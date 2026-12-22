@@ -697,7 +697,7 @@ async function main(): Promise<void> {
       const spaced = new MangaKatanaScraper(60);
       await Promise.all(["A", "B", "C"].map((t) => spaced.scrapeChapters(t)));
       check("🔴 trois séries en parallèle : les recherches partent espacées, pas ensemble",
-        starts.length === 3 && starts[1] - starts[0] >= 50 && starts[2] - starts[1] >= 50, starts);
+        starts.length === 3 && starts[1] - starts[0] >= 55 && starts[2] - starts[0] >= 115, starts);
 
       const known = "https://mangakatana.com/manga/x.1/c4";
       stub(() => fakeResponse({ status: 200, body: mangaPage }));
