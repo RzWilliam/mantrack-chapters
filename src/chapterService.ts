@@ -7,7 +7,7 @@ import {
   ScrapedChapter,
 } from "./types";
 import { scraperManager, type ProviderError } from "./scrapers/scraperManager";
-import { selectChaptersToUpsert } from "./lib/chapterDelta";
+import { dedupeChapters, selectChaptersToUpsert } from "./lib/chapterDelta";
 
 /**
  * Nombre de chapitres les plus récents systématiquement réécrits, même déjà en base
@@ -385,12 +385,15 @@ export class ChapterService {
    * ⚠️ `inserted` n'est PAS `chapters.length`. Cf. `ChapterSelection.inserted` :
    * la fenêtre de rafraîchissement réécrit les N chapitres les plus récents à chaque
    * run, donc `chapters.length >= N` même quand la série n'a rien publié.
+   *
+   * 🔴 `error` est renseigné quand la base a refusé l'écriture : rien n'a été
+   * enregistré pour cette source, et l'appelant ne doit pas compter un succès.
    */
   private async saveChaptersWithStats(
     mangaId: number,
     providerId: string,
     scrapedChapters: ScrapedChapter[]
-  ): Promise<{ chapters: Chapter[]; inserted: number }> {
+  ): Promise<{ chapters: Chapter[]; inserted: number; error?: string }> {
     if (scrapedChapters.length === 0) {
       return { chapters: [], inserted: 0 };
     }
@@ -407,27 +410,30 @@ export class ChapterService {
     // plus 5 lignes par source à chaque run pour rien. Cf. `selectChaptersToUpsert`.
     const existing = await this.fetchExistingChapters(mangaId, providerId);
 
+    const chapters = dedupeChapters(scrapedChapters, existing);
+    if (chapters.length < scrapedChapters.length) {
+      console.log(
+        `  ⧉ ${scrapedChapters.length - chapters.length} duplicate chapter number(s) ignored`
+      );
+    }
+
     // ⚠️ `existing === null` = on ne PEUT pas savoir ce qui est neuf (lecture en
     // échec, ou écriture en delta désactivée). On compte alors tout comme neuf.
     // Le choix n'est pas neutre : un id envoyé pour rien ne coûte qu'un diff à vide
     // côté app, tandis qu'un id oublié est une notification DÉFINITIVEMENT perdue —
     // au run suivant le chapitre est en base, donc « connu », et plus jamais neuf.
     const { toUpsert, skipped, relinked, inserted } = existing
-      ? selectChaptersToUpsert(
-          scrapedChapters,
-          existing,
-          CHAPTER_REFRESH_WINDOW
-        )
+      ? selectChaptersToUpsert(chapters, existing, CHAPTER_REFRESH_WINDOW)
       : {
-          toUpsert: scrapedChapters,
+          toUpsert: chapters,
           skipped: 0,
           relinked: 0,
-          inserted: scrapedChapters.length,
+          inserted: chapters.length,
         };
 
     if (skipped > 0) {
       console.log(
-        `  ↩︎ ${skipped}/${scrapedChapters.length} chapters already stored and unchanged — not rewritten`
+        `  ↩︎ ${skipped}/${chapters.length} chapters already stored and unchanged — not rewritten`
       );
     }
 
@@ -471,9 +477,16 @@ export class ChapterService {
       .select();
 
     if (error) {
-      console.error("Error saving chapters:", error);
+      console.error(
+        `Error saving chapters (manga ${mangaId}, provider ${providerId}):`,
+        error
+      );
       // Rien n'a été écrit : rien n'est neuf non plus.
-      return { chapters: [], inserted: 0 };
+      return {
+        chapters: [],
+        inserted: 0,
+        error: error.code ? `${error.message} (${error.code})` : error.message,
+      };
     }
 
     return { chapters: data || [], inserted };
@@ -830,6 +843,14 @@ export class ChapterService {
     }>;
     /** Sources en échec pour cette série. Champ additif : les appelants historiques l'ignorent. */
     errors: ProviderError[];
+    /**
+     * Sources dont les chapitres ont été trouvés mais PAS enregistrés en base.
+     *
+     * 🔴 Une seule suffit pour que `success` soit faux : la série garde son ancien
+     * `last_chapters_update` et repart au run suivant. Les compteurs restent exacts,
+     * car les autres sources, elles, ont pu être enregistrées.
+     */
+    saveErrors: ProviderError[];
     /** Coût irréductible de la série (provider le plus lent, hors attente de jeton). */
     busyMs: number;
     /** Plus longue attente d'un jeton de source sur cette série. */
@@ -877,6 +898,7 @@ export class ChapterService {
           totalNewChapters: 0,
           providers: [],
           errors,
+          saveErrors: [],
           busyMs,
           waitedMs,
           error: `No provider answered — ${detail}`,
@@ -891,6 +913,7 @@ export class ChapterService {
           totalNewChapters: 0,
           providers: [],
           errors,
+          saveErrors: [],
           busyMs,
           waitedMs,
         };
@@ -901,6 +924,7 @@ export class ChapterService {
         chaptersAdded: number;
         chaptersNew: number;
       }> = [];
+      const saveErrors: ProviderError[] = [];
       let totalAdded = 0;
       let totalNew = 0;
 
@@ -919,18 +943,37 @@ export class ChapterService {
           continue;
         }
 
-        const provider = await this.getOrCreateProvider(
-          foundProvider,
-          scraperConfig.baseUrl
-        );
+        let provider: Provider;
+        try {
+          provider = await this.getOrCreateProvider(
+            foundProvider,
+            scraperConfig.baseUrl
+          );
+        } catch (error) {
+          saveErrors.push({
+            provider: foundProvider,
+            message:
+              (error as { message?: string } | null)?.message ?? "Unknown error",
+          });
+          continue;
+        }
 
         // Sauvegarder les chapitres
-        const { chapters: savedChapters, inserted } =
-          await this.saveChaptersWithStats(
-            mangaId,
-            provider.id,
-            scrapedChapters
-          );
+        const {
+          chapters: savedChapters,
+          inserted,
+          error: saveError,
+        } = await this.saveChaptersWithStats(
+          mangaId,
+          provider.id,
+          scrapedChapters
+        );
+
+        // Le refus d'une source ne prive pas la série des suivantes.
+        if (saveError) {
+          saveErrors.push({ provider: foundProvider, message: saveError });
+          continue;
+        }
 
         providerResults.push({
           provider: foundProvider,
@@ -947,13 +990,19 @@ export class ChapterService {
       );
 
       return {
-        success: true,
+        success: saveErrors.length === 0,
         totalChaptersAdded: totalAdded,
         totalNewChapters: totalNew,
         providers: providerResults,
         errors,
+        saveErrors,
         busyMs,
         waitedMs,
+        ...(saveErrors.length > 0 && {
+          error: `Chapters not saved — ${saveErrors
+            .map((e) => `${e.provider}: ${e.message}`)
+            .join(" | ")}`,
+        }),
       };
     } catch (error) {
       console.error("Error updating chapters from all providers:", error);
@@ -963,6 +1012,7 @@ export class ChapterService {
         totalNewChapters: 0,
         providers: [],
         errors: [],
+        saveErrors: [],
         busyMs: 0,
         waitedMs: 0,
         error: error instanceof Error ? error.message : "Unknown error",

@@ -31,6 +31,16 @@ export function percentile(sorted: number[], p: number): number {
   return sorted[i];
 }
 
+/** Chapitres trouvés chez une source mais refusés par la base, pour une série. */
+export interface SaveFailure {
+  title: string;
+  provider: string;
+  message: string;
+}
+
+/** Au-delà, le bilan ne fait plus que compter : une base en panne refuse tout. */
+const MAX_LISTED_SAVE_FAILURES = 20;
+
 export interface RunSummaryInput {
   seriesWithChapters: number;
   needingUpdate: number;
@@ -72,6 +82,8 @@ export interface RunSummaryInput {
   providers: ProviderAggregate[];
   /** Sources coupées par le coupe-circuit pendant ce run. */
   trippedProviders: string[];
+  /** Écritures de chapitres refusées par la base pendant ce run. */
+  saveFailures: SaveFailure[];
 }
 
 /**
@@ -100,7 +112,10 @@ export function buildRunSummary(input: RunSummaryInput): string[] {
   // s'il grimpe, c'est cette limite — et non la concurrence globale — qui cadence le run.
   const queued = capacityMs ? (100 * waitMs) / capacityMs : 0;
 
-  const alerts = buildProviderAlerts(input.providers);
+  const alerts = [
+    ...buildSaveFailureAlerts(input.saveFailures),
+    ...buildProviderAlerts(input.providers),
+  ];
 
   return [
     `## 📚 Chapter update — ${new Date().toISOString()}`,
@@ -130,6 +145,7 @@ export function buildRunSummary(input: RunSummaryInput): string[] {
     } |`,
     `| Updated successfully | ${input.succeeded} / ${input.processed} |`,
     `| Chapters written | ${input.chaptersWritten} (${input.newChapters} new, the rest refreshed for \`release_date\`) |`,
+    `| Database save failures | ${input.saveFailures.length} |`,
     `| Total duration | ${fmtMs(input.totalMs)} |`,
     `| Concurrency | ${input.concurrency} series${
       input.sourceConcurrency ? `, ${input.sourceConcurrency}/source` : ""
@@ -151,6 +167,21 @@ export function buildRunSummary(input: RunSummaryInput): string[] {
           ...input.tierBreakdown.map(
             (t) => `| ${t.label} | ${t.intervalHours}h | ${t.candidates} |`
           ),
+          "",
+        ]
+      : []),
+    ...(input.saveFailures.length
+      ? [
+          "### Database save failures",
+          "",
+          "Chapters found but not stored. These series are retried on the next run.",
+          "",
+          ...input.saveFailures
+            .slice(0, MAX_LISTED_SAVE_FAILURES)
+            .map((f) => `- ${f.title} — ${f.provider}: ${f.message.replace(/\s+/g, " ")}`),
+          ...(input.saveFailures.length > MAX_LISTED_SAVE_FAILURES
+            ? [`- … and ${input.saveFailures.length - MAX_LISTED_SAVE_FAILURES} more`]
+            : []),
           "",
         ]
       : []),
@@ -260,6 +291,35 @@ export function buildProviderAlerts(
   }
 
   return alerts;
+}
+
+/**
+ * Une seule alerte pour toutes les écritures refusées, dès la première : contrairement
+ * à une source qui hoquette, la base n'a aucune raison ordinaire de refuser des
+ * chapitres. Le détail par série est dans le bilan.
+ */
+export function buildSaveFailureAlerts(failures: SaveFailure[]): string[] {
+  if (failures.length === 0) return [];
+  const series = new Set(failures.map((f) => f.title)).size;
+  return [
+    `database: chapters not saved for ${series} series (${failures.length} source(s) refused) — retried on the next run`,
+  ];
+}
+
+/**
+ * Le job doit-il échouer ? Uniquement si le run avait du travail et que RIEN n'a abouti.
+ *
+ * ⚠️ `chaptersWritten` compte : une série dont une seule source est refusée est « en
+ * échec » (pour être retentée) alors que les autres ont été enregistrées. Beaucoup de
+ * runs ne traitent qu'une série ; sans ce critère, ce cas virerait au rouge toutes les
+ * 30 min pour une dégradation partielle. Une base qui refuse tout reste bien un échec.
+ */
+export function isTotalFailure(run: {
+  processed: number;
+  succeeded: number;
+  chaptersWritten: number;
+}): boolean {
+  return run.processed > 0 && run.succeeded === 0 && run.chaptersWritten === 0;
 }
 
 /**

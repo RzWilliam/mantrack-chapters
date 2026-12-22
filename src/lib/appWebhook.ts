@@ -66,8 +66,10 @@ export interface NotifiableResult {
  * et à faire recalculer à l'app un diff vide pour chaque série — précisément ce que
  * cette liste d'ids existe pour éviter.
  *
- * Le critère n'est pas non plus `success` seul : une série traitée sans nouveauté
- * est un succès parfaitement ordinaire, et c'est le cas de très loin le plus fréquent.
+ * `success` n'entre pas en compte. Une série traitée sans nouveauté est un succès
+ * parfaitement ordinaire ; et une série en échec peut avoir du neuf, quand la base a
+ * refusé une source mais enregistré les autres. L'omettre perdrait la notification
+ * pour de bon : au run suivant, ces chapitres sont déjà connus.
  *
  * Dédoublonné et trié : le cron produit une ligne par série, mais un payload
  * stable se relit et se compare, et l'appelant n'a pas à connaître cette garantie.
@@ -75,7 +77,6 @@ export interface NotifiableResult {
 export function collectNotifiableMalIds(results: NotifiableResult[]): number[] {
   const ids = new Set<number>();
   for (const r of results) {
-    if (!r.success) continue;
     if (!r.chapters_new || r.chapters_new <= 0) continue;
     ids.add(r.manga_id);
   }

@@ -55,7 +55,41 @@ export interface ChapterSelection {
 }
 
 /**
- * @param scraped - ce que la source affiche aujourd'hui
+ * Ramène la liste d'une source à UNE entrée par numéro de chapitre.
+ *
+ * 🔴 Raison d'être : la clé unique est (source, série, numéro). Deux lignes de même
+ * numéro dans un seul upsert font refuser TOUT le lot par Postgres (erreur 21000) :
+ * la source perdait donc tous ses chapitres pour la série, à chaque run. Cas réel :
+ * Weeb Central renumérote à chaque saison (« S1 - Chapter 1 », « S2 - Chapter 1 »).
+ *
+ * Quel lien garder :
+ *  1. **celui déjà en base**, s'il est toujours proposé. C'est ce qui rend le choix
+ *     stable : sans cela, `selectChaptersToUpsert` verrait un lien « révisé » et la
+ *     ligne serait réécrite à chaque run ;
+ *  2. sinon **le dernier listé**. Weeb Central liste du plus récent au plus ancien :
+ *     on garde donc la première saison en entier plutôt qu'un mélange, et une saison
+ *     ajoutée plus tard en tête de liste ne change pas le choix.
+ *
+ * @param existing - lien déjà stocké par numéro, ou `null` si la lecture a échoué
+ */
+export function dedupeChapters(
+  scraped: ScrapedChapter[],
+  existing: Map<number, string | null> | null
+): ScrapedChapter[] {
+  const kept = new Map<number, ScrapedChapter>();
+  for (const chapter of scraped) {
+    const current = kept.get(chapter.chapter_number);
+    const currentIsStored =
+      current !== undefined &&
+      existing?.get(chapter.chapter_number) === current.link;
+    if (!currentIsStored) kept.set(chapter.chapter_number, chapter);
+  }
+  return [...kept.values()];
+}
+
+/**
+ * @param scraped - ce que la source affiche aujourd'hui, sans numéro en double
+ *   (cf. `dedupeChapters`)
  * @param existing - lien déjà stocké, par numéro, pour ce couple (série, source)
  * @param refreshWindow - nombre de chapitres récents systématiquement réécrits
  */

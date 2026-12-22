@@ -164,6 +164,20 @@ issued: same rows, same index, `link` in addition to the number.
 > parameter, a token, a reordered query string), and the comparison will never converge. That is
 > the single failure mode of comparing links, and this is how it shows up.
 
+### One row per chapter number
+
+The unique key is (source, series, number), and Postgres rejects a **whole batch** that holds the
+same key twice (error `21000`). Weeb Central restarts numbering every season ("S1 - Chapter 1",
+"S2 - Chapter 1"), so those series never got a single Weeb Central chapter. The list is now
+reduced to one entry per number (`dedupeChapters`):
+
+1. **the link already stored**, if the source still shows it — otherwise the row would look
+   "revised" and be rewritten on every run;
+2. otherwise **the last one listed**. Weeb Central lists newest first, so this keeps the first
+   season whole, and a season added later at the top doesn't change the pick.
+
+> ⚠️ The other seasons' chapters sharing that number are not stored: the key has no room for them.
+
 If anything looks off, `CHAPTER_DELTA_UPSERT=0` restores the previous behaviour without a
 deploy. A failed read also falls back to a full upsert on its own — when in doubt the code
 writes too much, never too little.
@@ -181,6 +195,10 @@ Each run publishes a report to the job summary — no need to unfold a single lo
   limits*. The two are kept apart on purpose: the occupancy rate counts scraping time only, so
   waiting for a source slot can never inflate it. If the queueing share climbs, it's
   `CRON_SOURCE_CONCURRENCY` — not `CRON_CONCURRENCY` — that is pacing the run.
+
+`Database save failures` counts the sources whose chapters were found but refused by the database,
+listed by series further down. Such a series is **not** a success: its `last_chapters_update` stays
+put, so the next run retries it. What its other sources saved is kept, counted and notified.
 
 `Errors` is now trustworthy: since the **error contract** landed (`src/scrapers/types.ts`), a
 scraper returns `[]` only for "not found here" and lets network, HTTP, timeout and parsing
@@ -246,9 +264,10 @@ A report nobody opens alerts nobody. Two mechanisms, deliberately unequal:
 
 - **`::warning::` annotations**, shown at the top of the run without opening the logs. Raised when
   a source crosses a threshold over at least 50 attempts: **>80% errors**, or **>98% empties** —
-  the signature of a silent breakage. Also raised when the circuit breaker opens.
+  the signature of a silent breakage. Also raised when the circuit breaker opens, and as soon as
+  the database refuses to store chapters.
 - **The job fails (red, notification)** in exactly one case: the run had work to do and **not a
-  single series** could be updated. Nothing else. The workflow fires 48 times a day; an alert that
+  single series** could be updated, with no chapter written either. Nothing else. The workflow fires 48 times a day; an alert that
   cries over a partial degradation gets muted within a week, and then you're back to discovering a
   dead source weeks later.
 

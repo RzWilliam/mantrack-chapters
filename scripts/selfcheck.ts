@@ -14,11 +14,13 @@
  */
 
 // Les clients Supabase se construisent à l'import et exigent ces variables. Les
-// valeurs sont bidon : aucune requête n'est émise (les scrapers sont doublés et la
-// synchro DB est court-circuitée).
-process.env.NEXT_PUBLIC_SUPABASE_URL ||= "https://selfcheck.invalid";
-process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||= "selfcheck";
-process.env.SUPABASE_SERVICE_ROLE_KEY ||= "selfcheck";
+// valeurs sont bidon : aucune requête n'est émise (les scrapers sont doublés, la
+// synchro DB est court-circuitée et les écritures vont à une base en mémoire).
+// 🔴 Imposées, et non « à défaut » : un shell qui porte les vraies clés ne doit
+// jamais pouvoir faire écrire ce script en production.
+process.env.NEXT_PUBLIC_SUPABASE_URL = "https://selfcheck.invalid";
+process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "selfcheck";
+process.env.SUPABASE_SERVICE_ROLE_KEY = "selfcheck";
 
 // Délai de repli MangaKatana raccourci : les assertions plus bas vérifient QUAND il
 // s'applique, pas sa durée. Lu à l'import du scraper, donc posé ici.
@@ -41,10 +43,11 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main(): Promise<void> {
   // Imports dynamiques : ils doivent s'exécuter APRÈS les variables ci-dessus.
-  const { buildProviderAlerts, buildRunSummary } = await import("../src/lib/runSummary");
+  const { buildProviderAlerts, buildRunSummary, buildSaveFailureAlerts, isTotalFailure } =
+    await import("../src/lib/runSummary");
   const { Semaphore } = await import("../src/lib/semaphore");
   const { DEFAULT_TIERS, parseTiers, tierFor } = await import("../src/lib/refreshTiers");
-  const { selectChaptersToUpsert } = await import("../src/lib/chapterDelta");
+  const { dedupeChapters, selectChaptersToUpsert } = await import("../src/lib/chapterDelta");
   const { ScraperManager } = await import("../src/scrapers/scraperManager");
   type ScraperConfig = import("../src/scrapers/types").ScraperConfig;
   type ScrapedChapter = import("../src/types").ScrapedChapter;
@@ -89,6 +92,7 @@ async function main(): Promise<void> {
     succeeded: 690, chaptersWritten: 12, newChapters: 3, totalMs: 600_000, concurrency: 8, batchDelayMs: 300,
     updateIntervalHours: 2, providers: [P("Weeb Central", 700, 695, 0)],
     trippedProviders: ["MangaPark"],
+    saveFailures: [],
   };
   const withQueue = buildRunSummary({
     ...baseSummary, processed: 900, succeeded: 900,
@@ -217,6 +221,134 @@ async function main(): Promise<void> {
     const movedRecent = new Map(longStored).set(100, "https://source/ancien-chapitre-100");
     r = selectChaptersToUpsert(long, movedRecent, 5);
     check("sonde `relinked` : ignore la fenêtre, qui réécrit de toute façon", r.toUpsert.length === 5 && r.relinked === 0, r);
+  }
+
+  // Weeb Central renumérote à chaque saison et liste du plus récent au plus ancien.
+  console.log("\n— Numéro en double chez une source : un seul gardé, toujours le même");
+  {
+    const season = (s: number, n: number) =>
+      ({ chapter_number: n, link: `s${s}-${n}`, release_date: null }) as ScrapedChapter;
+    const links = (chapters: ScrapedChapter[]) =>
+      [...chapters].sort((a, b) => a.chapter_number - b.chapter_number).map((c) => c.link).join();
+    const listed = [season(3, 1), season(2, 2), season(2, 1), season(1, 3), season(1, 2), season(1, 1)];
+
+    check("🔴 première visite : la première saison en entier, une entrée par numéro",
+      links(dedupeChapters(listed, new Map())) === "s1-1,s1-2,s1-3");
+    check("lecture de la base en échec : même choix",
+      links(dedupeChapters(listed, null)) === "s1-1,s1-2,s1-3");
+    check("une saison ajoutée en tête de liste ne change rien",
+      links(dedupeChapters([season(4, 1), ...listed], null)) === "s1-1,s1-2,s1-3");
+
+    const storedLinks = new Map<number, string | null>([[1, "s2-1"], [2, "s1-2"], [3, "s1-3"]]);
+    for (const [label, source] of [["", listed], [" (ordre inversé)", [...listed].reverse()]] as const) {
+      const kept = dedupeChapters(source, storedLinks);
+      const r = selectChaptersToUpsert(kept, storedLinks, 0);
+      check(`🔴 le lien déjà en base est gardé : aucune réécriture${label}`,
+        kept.length === 3 && r.toUpsert.length === 0 && r.relinked === 0, r);
+    }
+    check("lien stocké disparu de la source : remplacé par un lien proposé",
+      links(dedupeChapters([season(2, 1), season(1, 1)], new Map([[1, "mort"]]))) === "s1-1");
+    check("sans doublon : rien n'est retiré",
+      links(dedupeChapters([season(1, 2), season(1, 1)], new Map())) === "s1-1,s1-2");
+  }
+
+  // Service réel, clients Supabase réels : seul leur `fetch` est doublé (ils n'utilisent
+  // pas `globalThis.fetch`), par une base en mémoire qui refuse comme Postgres un lot contenant deux fois la même clé.
+  console.log("\n— Enregistrement en base : doublons et refus, de bout en bout");
+  {
+    const { ChapterService } = await import("../src/chapterService");
+    const { scraperManager } = await import("../src/scrapers/scraperManager");
+    const { collectNotifiableMalIds } = await import("../src/lib/appWebhook");
+    const { supabase } = await import("../src/lib/supabase");
+    const { supabaseAdmin } = await import("../src/lib/supabaseAdmin");
+
+    const rows = new Map<string, { chapter_number: number; link: string }>();
+    const refused = new Set<string>();
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const realScrape = scraperManager.scrapeWithAllProviders;
+    const fakeDatabase = async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const eq = (key: string) => (url.searchParams.get(key) ?? "").replace(/^eq\./, "");
+      if (url.pathname.endsWith("/providers")) return json({ id: eq("name"), name: eq("name") });
+      if (init?.method !== "POST") {
+        const prefix = `${eq("provider_id")}|${eq("manga_id")}|`;
+        return json([...rows].filter(([key]) => key.startsWith(prefix)).map(([, row]) => row));
+      }
+      const batch = JSON.parse(String(init.body)) as Array<{
+        provider_id: string; manga_id: number; chapter_number: number; link: string;
+      }>;
+      const keys = batch.map((c) => `${c.provider_id}|${c.manga_id}|${c.chapter_number}`);
+      if (new Set(keys).size < keys.length) {
+        return json({ code: "21000", message: "ON CONFLICT DO UPDATE command cannot affect row a second time" }, 500);
+      }
+      if (refused.has(batch[0].provider_id)) {
+        return json({ code: "25006", message: "cannot execute INSERT in a read-only transaction" }, 500);
+      }
+      batch.forEach((c, i) => rows.set(keys[i], { chapter_number: c.chapter_number, link: c.link }));
+      return json(batch, 201);
+    };
+    for (const client of [supabase, supabaseAdmin]) {
+      (client as unknown as { rest: { fetch: typeof fakeDatabase } }).rest.fetch = fakeDatabase;
+    }
+
+    const season = (s: number, n: number) => ({ ...chapter(n), link: `s${s}-${n}` });
+    const outcome = (results: Array<{ provider: string; chapters: ScrapedChapter[] }>) => {
+      scraperManager.scrapeWithAllProviders = async () => ({
+        results, errors: [], attempted: results.length, skipped: [], busyMs: 1, waitedMs: 0,
+      });
+    };
+    const service = new ChapterService();
+    const run = () => service.updateChaptersFromAllProviders(1, "Série", "Manga", 1);
+    try {
+      outcome([
+        { provider: "Weeb Central", chapters: [season(2, 1), season(1, 3), season(1, 2), season(1, 1)] },
+        { provider: "MangaDex", chapters: [chapter(1)] },
+      ]);
+      let out = await run();
+      check("🔴 un numéro en double n'empêche plus d'enregistrer les autres chapitres",
+        out.success && out.totalNewChapters === 4 && rows.size === 4, out);
+      check("… et le lien gardé est celui de la première saison",
+        rows.get("Weeb Central|1|1")?.link === "s1-1");
+      out = await run();
+      check("run suivant : aucune nouveauté, même lien",
+        out.success && out.totalNewChapters === 0 && rows.get("Weeb Central|1|1")?.link === "s1-1", out);
+
+      rows.clear();
+      refused.add("Weeb Central");
+      out = await run();
+      check("🔴 écriture refusée : la série est en ÉCHEC, donc retentée au run suivant",
+        !out.success && out.saveErrors.length === 1 && out.saveErrors[0].provider === "Weeb Central" &&
+          /read-only.*25006/.test(out.error ?? ""), out);
+      check("… les autres sources sont quand même enregistrées et comptées",
+        out.totalNewChapters === 1 && rows.has("MangaDex|1|1"), out);
+      check("🔴 … et leurs nouveautés signalées à l'app malgré l'échec",
+        collectNotifiableMalIds([{ manga_id: 1, success: out.success, chapters_new: out.totalNewChapters }]).join() === "1");
+
+      const report = buildRunSummary({
+        ...baseSummary, mangaDurations: [1], mangaBusyDurations: [1], mangaWaitDurations: [0],
+        sourceConcurrency: 0, tierBreakdown: [],
+        saveFailures: out.saveErrors.map((f) => ({ title: "Série", ...f })),
+      }).join("\n");
+      check("🔴 le bilan compte et nomme l'écriture refusée",
+        /Database save failures \| 1 \|/.test(report) && /- Série — Weeb Central: .*25006/.test(report) &&
+          /> - database: chapters not saved for 1 series/.test(report), report);
+      check("aucun refus : aucune alerte", buildSaveFailureAlerts([]).length === 0);
+      check("refus partiel : le job ne vire pas au rouge",
+        !isTotalFailure({ processed: 1, succeeded: 0, chaptersWritten: out.totalChaptersAdded }));
+
+      refused.add("MangaDex");
+      out = await run();
+      check("🔴 base qui refuse tout : le job échoue",
+        out.saveErrors.length === 2 &&
+          isTotalFailure({ processed: 1, succeeded: 0, chaptersWritten: out.totalChaptersAdded }), out);
+
+      refused.clear();
+      out = await run();
+      check("🔴 au run suivant, les chapitres refusés sont récupérés", out.success && rows.size === 4, out);
+    } finally {
+      scraperManager.scrapeWithAllProviders = realScrape;
+    }
   }
 
   console.log("\n— Ordonnancement des sources : identique à la logique dupliquée d'avant");
