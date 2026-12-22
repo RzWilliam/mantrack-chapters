@@ -536,6 +536,30 @@ export class ChapterService {
   }
 
   /**
+   * Un lien de chapitre déjà en base par source, pour cette série (le plus récent).
+   *
+   * Sert à deux choses : aller droit à la page de la série chez une source qui limite
+   * sa recherche, et savoir qu'un résultat vide est anormal (cf. `buildProviderAlerts`).
+   * Une lecture en échec n'est pas bloquante : on retombe sur la recherche.
+   */
+  private async fetchKnownLinks(mangaId: number): Promise<Map<string, string>> {
+    const { data, error } = await supabaseAdmin
+      .from("providers")
+      .select("name, chapters!inner(link)")
+      .eq("chapters.manga_id", mangaId)
+      .order("chapter_number", { referencedTable: "chapters", ascending: false })
+      .limit(1, { referencedTable: "chapters" });
+
+    if (error) {
+      console.warn("Could not read known links, searching instead:", error.message);
+      return new Map();
+    }
+
+    const rows = data as unknown as { name: string; chapters: { link: string }[] }[];
+    return new Map(rows.map((row) => [row.name, row.chapters[0]?.link ?? ""]));
+  }
+
+  /**
    * Get AsuraComic provider
    */
   async getAsuraComicProvider(): Promise<Provider | null> {
@@ -865,13 +889,15 @@ export class ChapterService {
       );
 
       // Utiliser le scraper manager pour essayer TOUS les providers
+      const knownLinks = await this.fetchKnownLinks(mangaId);
       const { results, errors, attempted, skipped, busyMs, waitedMs } =
         await scraperManager.scrapeWithAllProviders(
           mangaTitle,
           mangaType,
           malId,
           titleSynonyms,
-          titleEnglish
+          titleEnglish,
+          knownLinks
         );
 
       // 🔴 « Aucun chapitre » ne vaut PAS « échec » : une série peut être légitimement

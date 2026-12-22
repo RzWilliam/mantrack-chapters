@@ -208,11 +208,11 @@ export function buildRunSummary(input: RunSummaryInput): string[] {
     "",
     "Sorted by total time: the pace-setter comes first.",
     "",
-    "| Provider | Attempts | With chapters | Empty | Errors | Median | p95 | Max |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|",
+    "| Provider | Attempts | With chapters | Empty | Empty though covered | Errors | Median | p95 | Max |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ...input.providers.map(
       (a) =>
-        `| ${a.provider} | ${a.attempts} | ${a.withChapters} | ${a.empty} | ${
+        `| ${a.provider} | ${a.attempts} | ${a.withChapters} | ${a.empty} | ${a.knownEmpty} / ${a.known} | ${
           a.errors
         } | ${fmtMs(a.medianMs)} | ${fmtMs(a.p95Ms)} | ${fmtMs(a.maxMs)} |`
     ),
@@ -254,6 +254,9 @@ export function writeRunSummary(lines: string[]): void {
 export const ALERT_MIN_ATTEMPTS = 50;
 export const ALERT_ERROR_RATE = 0.8;
 export const ALERT_EMPTY_RATE = 0.98;
+/** Séries que la source couvrait déjà : leur vide est anormal, quelle que soit sa taille. */
+export const ALERT_KNOWN_MIN = 20;
+export const ALERT_KNOWN_EMPTY_RATE = 0.5;
 
 /**
  * Sources dont le comportement sur ce run justifie une alerte.
@@ -264,6 +267,11 @@ export const ALERT_EMPTY_RATE = 0.98;
  *     SILENCIEUSE, le cas Weeb Central qui a mis des semaines à être vu. Un scraper
  *     dont le sélecteur ne matche plus renvoie un `[]` parfaitement légitime en
  *     apparence — seul le taux, sur tout le catalogue, le trahit.
+ *
+ * 🔴 Le taux de vides brut ne suffit pas : MangaKatana est restée des mois à ~95 %,
+ * sous le seuil, et Rokari Comics y est NORMALEMENT (petit catalogue). Ce qui les
+ * distingue, ce sont les séries dont la base a déjà des chapitres de cette source :
+ * elles devraient en rendre. D'où un second critère, restreint à ces séries-là.
  */
 export function buildProviderAlerts(
   providers: ProviderAggregate[],
@@ -272,6 +280,16 @@ export function buildProviderAlerts(
   const alerts: string[] = [];
 
   for (const p of providers) {
+    if (
+      p.known >= ALERT_KNOWN_MIN &&
+      p.knownEmpty / p.known > ALERT_KNOWN_EMPTY_RATE
+    ) {
+      alerts.push(
+        `${p.provider}: ${p.knownEmpty} of ${p.known} series it already covers came back empty — likely a silent breakage`
+      );
+      continue;
+    }
+
     if (p.attempts < minAttempts) continue;
 
     const errorRate = p.errors / p.attempts;

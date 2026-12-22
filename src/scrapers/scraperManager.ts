@@ -351,7 +351,8 @@ export class ScraperManager {
     mangaTitle: string,
     malId?: number,
     titleSynonyms?: string[],
-    titleEnglish?: string
+    titleEnglish?: string,
+    knownLink?: string
   ): Promise<ScrapedChapter[]> {
     await this.ensureInitialized();
     
@@ -367,7 +368,7 @@ export class ScraperManager {
     }
 
     console.log(`Using ${config.name} scraper for: ${mangaTitle}${malId ? ` (MAL ID: ${malId})` : ''}`);
-    return await scraper.scrapeChapters(mangaTitle, malId, titleSynonyms, titleEnglish);
+    return await scraper.scrapeChapters(mangaTitle, malId, titleSynonyms, titleEnglish, knownLink);
   }
 
   /**
@@ -528,6 +529,7 @@ export class ScraperManager {
    * @param malId - Optional MyAnimeList ID for precise matching
    * @param titleSynonyms - Optional array of alternative titles to try
    * @param titleEnglish - Optional English title (for providers that prefer it)
+   * @param knownLinks - Par source, un lien de chapitre déjà en base pour cette série
    *
    * ⚠️ Le retour distingue trois choses que l'ancienne version confondait : ce qui a
    * été trouvé (`results`), ce qui a ÉCHOUÉ (`errors`), et ce qui n'a même pas été
@@ -540,7 +542,8 @@ export class ScraperManager {
     mangaType?: string,
     malId?: number,
     titleSynonyms?: string[],
-    titleEnglish?: string
+    titleEnglish?: string,
+    knownLinks?: ReadonlyMap<string, string>
   ): Promise<AllProvidersOutcome> {
     const enabledScrapers = await this.getEnabledScrapers();
 
@@ -604,7 +607,7 @@ export class ScraperManager {
         // plus lent, puisqu'ils tournent tous en parallèle ci-dessous.
         const startedAt = Date.now();
         try {
-          const chapters = await this.scrapeWithProvider(config.name, titleToUse, malId, titleSynonyms, titleEnglish);
+          const chapters = await this.scrapeWithProvider(config.name, titleToUse, malId, titleSynonyms, titleEnglish, knownLinks?.get(config.name));
           timings[index] = { busyMs: Date.now() - startedAt, waitedMs };
           scraperStats.record({
             provider: config.name,
@@ -616,6 +619,7 @@ export class ScraperManager {
             // produit un vide parfaitement légitime en apparence.
             outcome: chapters.length > 0 ? 'chapters' : 'empty',
             chapters: chapters.length,
+            known: knownLinks?.has(config.name) ?? false,
           });
           return { chapters, provider: config.name };
         } catch (error) {
@@ -625,6 +629,7 @@ export class ScraperManager {
             ms: Date.now() - startedAt,
             outcome: 'error',
             chapters: 0,
+            known: knownLinks?.has(config.name) ?? false,
           });
           throw error;
         }

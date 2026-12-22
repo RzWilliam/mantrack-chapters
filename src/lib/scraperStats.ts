@@ -28,6 +28,8 @@ interface Sample {
   ms: number;
   outcome: ProviderOutcome;
   chapters: number;
+  /** La base a déjà des chapitres de cette source pour cette série. */
+  known: boolean;
 }
 
 export interface ProviderAggregate {
@@ -37,6 +39,9 @@ export interface ProviderAggregate {
   empty: number;
   errors: number;
   chapters: number;
+  /** Séries déjà couvertes par cette source, et combien sont revenues vides. */
+  known: number;
+  knownEmpty: number;
   medianMs: number;
   p95Ms: number;
   maxMs: number;
@@ -83,6 +88,8 @@ export class ScraperStats {
           empty: list.filter((s) => s.outcome === "empty").length,
           errors: list.filter((s) => s.outcome === "error").length,
           chapters: list.reduce((sum, s) => sum + s.chapters, 0),
+          known: list.filter((s) => s.known).length,
+          knownEmpty: list.filter((s) => s.known && s.outcome === "empty").length,
           medianMs: percentile(durations, 50),
           p95Ms: percentile(durations, 95),
           maxMs: durations[durations.length - 1] ?? 0,

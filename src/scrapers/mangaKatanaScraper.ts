@@ -25,11 +25,25 @@ const BLANK_SEARCH_HTML_CHARS =
  * (cf. `scraperManager.scrapeWithAllProviders`), immobilisant un des 4 jetons à ne
  * rien faire — plafond de débit 4 / 5,4 s, soit ~240 s de plancher pour 177 séries.
  *
- * Le martèlement est de toute façon déjà borné par ce même jeton : ces 5 s étaient
- * une double assurance payée sur chaque série.
+ * Le débit des recherches, lui, est borné par `SEARCH_INTERVAL_MS`.
  */
 const BLANK_RETRY_DELAY_MS =
   Number(process.env.MANGAKATANA_RETRY_DELAY_MS) || 750;
+
+/**
+ * Écart minimal entre deux RECHERCHES, tous appels confondus.
+ *
+ * 🔴 MangaKatana limite le débit de sa recherche : au-delà d'environ une toutes les
+ * 3 s par adresse, elle répond 200 avec un corps vide (mesuré le 2026-12-22 : vide à
+ * 1,6 s d'écart, complète à 3,2 s). Le cron en lançait plusieurs par seconde : ~95 %
+ * des séries revenaient vides, et passaient pour absentes. Les pages de série, elles,
+ * n'ont pas montré cette limite.
+ */
+const SEARCH_INTERVAL_MS = (() => {
+  const raw = process.env.MANGAKATANA_SEARCH_INTERVAL_MS?.trim();
+  const parsed = Number(raw);
+  return raw && Number.isFinite(parsed) && parsed >= 0 ? parsed : 4_000;
+})();
 
 export interface MangaKatanaSearchResult {
   title: string;
@@ -56,6 +70,10 @@ interface MangaKatanaSearch {
 
 export class MangaKatanaScraper {
   private baseUrl = "https://mangakatana.com";
+  /** Date à partir de laquelle la prochaine recherche peut partir. */
+  private nextSearchAt = 0;
+
+  constructor(private readonly searchIntervalMs = SEARCH_INTERVAL_MS) {}
 
   /**
    * Helper method to add delay between requests
@@ -65,15 +83,42 @@ export class MangaKatanaScraper {
   }
 
   /**
+   * Attend le prochain créneau de recherche. Le créneau est réservé AVANT d'attendre :
+   * des séries traitées en parallèle se mettent en file au lieu de partir ensemble.
+   */
+  private async waitForSearchSlot(): Promise<void> {
+    const now = Date.now();
+    const slot = Math.max(now, this.nextSearchAt);
+    this.nextSearchAt = slot + this.searchIntervalMs;
+    if (slot > now) await this.sleep(slot - now);
+  }
+
+  /**
+   * Page de la série déduite d'un lien de chapitre (`/manga/<série>/c12` → `/manga/<série>`).
+   */
+  private seriesUrlFrom(chapterLink?: string): string | null {
+    const path = chapterLink?.match(/^https:\/\/mangakatana\.com(\/manga\/[^/?#]+)/)?.[1];
+    return path ? `${this.baseUrl}${path}` : null;
+  }
+
+  /**
    * Main method to scrape chapters for a manga title
    * @param mangaTitle - Titre du manga
    * @param malId - MAL ID (non utilisé par MangaKatana, mais requis par l'interface)
    * @param titleSynonyms - Optional array of alternative titles
    * @param titleEnglish - Optional English title to try as fallback
+   * @param knownLink - Lien d'un chapitre déjà en base : sa série est lue sans recherche
    */
-  async scrapeChapters(mangaTitle: string, malId?: number, titleSynonyms?: string[], titleEnglish?: string): Promise<ScrapedChapter[]> {
+  async scrapeChapters(mangaTitle: string, malId?: number, titleSynonyms?: string[], titleEnglish?: string, knownLink?: string): Promise<ScrapedChapter[]> {
     try {
       console.log(`Scraping MangaKatana for: ${mangaTitle}${malId ? ` (MAL ID: ${malId})` : ''}`);
+
+      const knownUrl = this.seriesUrlFrom(knownLink);
+      if (knownUrl) {
+        const chapters = await this.getChapters(knownUrl, { missingIsEmpty: true });
+        if (chapters.length > 0) return chapters;
+        console.log(`Known page has no chapters anymore, searching again: ${knownUrl}`);
+      }
 
       // Prepare all title variants for verification
       const allTitleVariants = [mangaTitle];
@@ -103,6 +148,12 @@ export class MangaKatanaScraper {
       }
 
       const searchResults = search.results;
+
+      // Encore vide après le repli : on ne sait PAS si la série existe. Le taire la
+      // ferait passer pour absente, ce qui a caché cette panne pendant des mois.
+      if (search.blank) {
+        throw new Error("Search returned a blank page (rate limited)");
+      }
 
       if (searchResults.length === 0) {
         console.log(`No manga found for "${mangaTitle}" on MangaKatana`);
@@ -153,6 +204,7 @@ export class MangaKatanaScraper {
         searchQuery
       )}&search_by=book_name`;
 
+      await this.waitForSearchSlot();
       console.log(`Searching MangaKatana: ${searchUrl}`);
 
       const response = await fetch(searchUrl, {
@@ -470,7 +522,10 @@ export class MangaKatanaScraper {
   /**
    * Get chapters from manga page
    */
-  private async getChapters(mangaUrl: string): Promise<ScrapedChapter[]> {
+  private async getChapters(
+    mangaUrl: string,
+    { missingIsEmpty = false } = {}
+  ): Promise<ScrapedChapter[]> {
     try {
       console.log(`Fetching chapters from: ${mangaUrl}`);
 
@@ -486,11 +541,19 @@ export class MangaKatanaScraper {
         },
       });
 
+      // Page connue mais retirée ou renommée : à l'appelant de relancer une recherche.
+      if (missingIsEmpty && (response.status === 404 || response.status === 410)) {
+        return [];
+      }
+
       if (!response.ok) {
         throw new Error(`Failed to fetch manga page: ${response.status}`);
       }
 
       const html = await response.text();
+      if (html.trim().length === 0) {
+        throw new Error("Manga page is blank (rate limited)");
+      }
       return this.parseChapters(html);
     } catch (error) {
       console.error("Error fetching chapters:", error);
