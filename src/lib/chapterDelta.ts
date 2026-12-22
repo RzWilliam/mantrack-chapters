@@ -55,7 +55,54 @@ export interface ChapterSelection {
 }
 
 /**
- * @param scraped - ce que la source affiche aujourd'hui
+ * Numéro tel que la base le stocke : la colonne est arrondie à 2 décimales.
+ *
+ * ⚠️ Sans cela, MangaDex 51.025 et 51.03 (Yuru Yuri) passent pour deux numéros
+ * distincts ici et n'en font qu'un en base ; et 51.025 ne serait jamais reconnu comme
+ * déjà enregistré. L'écriture `e2` arrondit la valeur DÉCIMALE, comme Postgres :
+ * `51.025 * 100` vaut 5102.499… en flottant et tomberait du mauvais côté.
+ */
+function storedNumber(chapterNumber: number): number {
+  return Number(`${Math.round(Number(`${chapterNumber}e2`))}e-2`) || chapterNumber;
+}
+
+/**
+ * Ramène la liste d'une source à UNE entrée par numéro de chapitre.
+ *
+ * 🔴 Raison d'être : la clé unique est (source, série, numéro). Deux lignes de même
+ * numéro dans un seul upsert font refuser TOUT le lot par Postgres (erreur 21000) :
+ * la source perdait donc tous ses chapitres pour la série, à chaque run. Cas réel :
+ * MangaDex liste 51.025 et 51.03 (Yuru Yuri), que la base arrondit au même numéro.
+ * Les saisons et prologues de Weeb Central qui recommencent à 1 sont écartés avant,
+ * par le scraper (`dropRestartedSeasons`, `preferMainLabel`). Les numéros sont comparés, et renvoyés, tels que la base les stocke.
+ *
+ * Quel lien garder :
+ *  1. **celui déjà en base**, s'il est toujours proposé. C'est ce qui rend le choix
+ *     stable : sans cela, `selectChaptersToUpsert` verrait un lien « révisé » et la
+ *     ligne serait réécrite à chaque run ;
+ *  2. sinon **le dernier listé**. Weeb Central liste du plus récent au plus ancien :
+ *     un ajout ultérieur en tête de liste ne change donc pas le choix.
+ *
+ * @param existing - lien déjà stocké par numéro, ou `null` si la lecture a échoué
+ */
+export function dedupeChapters(
+  scraped: ScrapedChapter[],
+  existing: Map<number, string | null> | null
+): ScrapedChapter[] {
+  const kept = new Map<number, ScrapedChapter>();
+  for (const chapter of scraped) {
+    const chapter_number = storedNumber(chapter.chapter_number);
+    const current = kept.get(chapter_number);
+    const currentIsStored =
+      current !== undefined && existing?.get(chapter_number) === current.link;
+    if (!currentIsStored) kept.set(chapter_number, { ...chapter, chapter_number });
+  }
+  return [...kept.values()];
+}
+
+/**
+ * @param scraped - ce que la source affiche aujourd'hui, sans numéro en double
+ *   (cf. `dedupeChapters`)
  * @param existing - lien déjà stocké, par numéro, pour ce couple (série, source)
  * @param refreshWindow - nombre de chapitres récents systématiquement réécrits
  */

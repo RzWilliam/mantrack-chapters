@@ -19,6 +19,63 @@ interface MangaChapter {
   [key: string]: unknown;
 }
 
+/** Saison portée par un libellé (« S2 - Episode 5 » → 2). Sans mention : la première. */
+function seasonOf(title: string): number {
+  return Number(title.match(/^S(\d+)\b/i)?.[1] ?? 1);
+}
+
+/**
+ * Écarte les saisons qui RECOMMENCENT la numérotation, et toutes les suivantes.
+ *
+ * 🔴 Leurs numéros ne sont pas ceux de la série : après une saison 1 de 80 chapitres,
+ * « S2 - Chapter 81 » est environ le 161e. L'enregistrer comme chapitre 81 ouvrirait
+ * le mauvais chapitre au lecteur ; mieux vaut un lien absent qu'un lien faux. Une
+ * saison qui CONTINUE la numérotation ne recoupe rien : elle est gardée.
+ */
+export function dropRestartedSeasons<
+  T extends { title: string; chapter_number: number },
+>(chapters: T[]): T[] {
+  const seasons = [...new Set(chapters.map((c) => seasonOf(c.title)))].sort(
+    (a, b) => a - b,
+  );
+  const kept = new Set<number>();
+  const numbers = new Set<number>();
+
+  for (const season of seasons) {
+    const own = chapters.filter((c) => seasonOf(c.title) === season);
+    if (own.some((c) => numbers.has(c.chapter_number))) break;
+    own.forEach((c) => numbers.add(c.chapter_number));
+    kept.add(season);
+  }
+
+  return chapters.filter((c) => kept.has(seasonOf(c.title)));
+}
+
+/**
+ * Quand un numéro existe sous plusieurs libellés, ne garde que le libellé principal
+ * (le plus fréquent de la série).
+ *
+ * ⚠️ Même risque de lien faux que les saisons : chez Berserk, « Prologue 1 » à
+ * « Prologue 16 » précèdent « Chapter 1 » et portent ailleurs les numéros 0.01 à 0.16.
+ */
+export function preferMainLabel<
+  T extends { title: string; chapter_number: number },
+>(chapters: T[]): T[] {
+  const labelOf = (c: T) => c.title.replace(/\s*\d+(\.\d+)?\s*$/, "");
+  const counts = new Map<string, number>();
+  for (const c of chapters) {
+    counts.set(labelOf(c), (counts.get(labelOf(c)) ?? 0) + 1);
+  }
+  const main = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const mainNumbers = new Set(
+    chapters.filter((c) => labelOf(c) === main).map((c) => c.chapter_number),
+  );
+
+  return chapters.filter(
+    (c) => labelOf(c) === main || !mainNumbers.has(c.chapter_number),
+  );
+}
+
 /**
  * Scraper pour Weeb Central utilisant got-scraping
  *
@@ -166,7 +223,7 @@ export class WeebCentralScraper implements MangaScraper {
       if (rawChapters.length === 0) return [];
 
       // Step 4: Map to ScrapedChapter
-      const scrapedChapters: ScrapedChapter[] = rawChapters
+      const numbered = rawChapters
         .map((chapter) => {
           const chapterNumber = this.extractChapterNumber(
             chapter.title || "",
@@ -175,6 +232,7 @@ export class WeebCentralScraper implements MangaScraper {
           );
           if (chapterNumber === null) return null;
           return {
+            title: chapter.title || "",
             chapter_number: chapterNumber,
             link: `${BASE_URL}/chapters/${chapter.id}`,
             release_date: chapter.releaseDate
@@ -182,7 +240,22 @@ export class WeebCentralScraper implements MangaScraper {
               : null,
           };
         })
-        .filter((ch): ch is ScrapedChapter => ch !== null);
+        .filter((ch) => ch !== null);
+
+      const kept = preferMainLabel(dropRestartedSeasons(numbered));
+      if (kept.length < numbered.length) {
+        console.log(
+          `[Weeb Central] Ignored ${numbered.length - kept.length} chapters whose number belongs to another chapter`,
+        );
+      }
+
+      const scrapedChapters: ScrapedChapter[] = kept.map(
+        ({ chapter_number, link, release_date }) => ({
+          chapter_number,
+          link,
+          release_date,
+        }),
+      );
 
       scrapedChapters.sort((a, b) => a.chapter_number - b.chapter_number);
 

@@ -27,8 +27,11 @@ import { scraperStats } from "../lib/scraperStats";
 import {
   buildProviderAlerts,
   buildRunSummary,
+  buildSaveFailureAlerts,
   emitAlerts,
+  isTotalFailure,
   writeRunSummary,
+  type SaveFailure,
 } from "../lib/runSummary";
 import {
   buildWebhookAlerts,
@@ -313,6 +316,8 @@ async function updateChapters(): Promise<RunOutcome> {
     const mangaBusyDurations: number[] = [];
     /** Attente d'un jeton de source par série. */
     const mangaWaitDurations: number[] = [];
+    /** Écritures de chapitres refusées par la base, pour le bilan et l'alerte. */
+    const saveFailures: SaveFailure[] = [];
 
     // Step 1: Get all distinct manga_ids that have chapters in the database,
     // avec la date de leur dernier chapitre (pour le palier de cadence).
@@ -480,8 +485,26 @@ async function updateChapters(): Promise<RunOutcome> {
           mangaBusyDurations.push(updatedChapters.busyMs);
           mangaWaitDurations.push(updatedChapters.waitedMs);
 
+          for (const failure of updatedChapters.saveErrors) {
+            saveFailures.push({ title: manga.title, ...failure });
+          }
+
           if (!updatedChapters.success) {
-            throw new Error(updatedChapters.error || "Scraping failed");
+            const error = updatedChapters.error || "Scraping failed";
+            console.error(`  ❌ Error updating ${manga.title}: ${error}`);
+            // Pas de `pendingMalIds` : la série reste éligible au prochain run.
+            // ⚠️ Les compteurs sont remontés malgré l'échec : une source refusée
+            // n'efface pas ce que les autres ont enregistré, et ces nouveautés-là ne
+            // seraient plus jamais « neuves » au run suivant (cf. le webhook).
+            return {
+              manga_id: manga.mal_id,
+              title: manga.title,
+              success: false,
+              chapters_found: updatedChapters.totalChaptersAdded,
+              chapters_new: updatedChapters.totalNewChapters,
+              providers_used: updatedChapters.providers.length,
+              error,
+            };
           }
 
           pendingMalIds.push(manga.mal_id);
@@ -574,11 +597,13 @@ async function updateChapters(): Promise<RunOutcome> {
         tierBreakdown,
         providers,
         trippedProviders,
+        saveFailures,
       })
     );
 
     // Annotations GitHub : un bilan que personne n'ouvre n'alerte personne.
     emitAlerts([
+      ...buildSaveFailureAlerts(saveFailures),
       ...buildProviderAlerts(providers),
       ...trippedProviders.map(
         (p) => `${p}: circuit breaker opened — skipped for the rest of the run`
@@ -636,8 +661,13 @@ updateChapters()
     // Volontairement binaire — le workflow se déclenche 48 fois par jour, une alerte
     // qui crie pour une dégradation partielle serait coupée en une semaine. Les
     // dégradations passent par les annotations `::warning::` (cf. `emitAlerts`).
-    const totalFailure = (summary.processed ?? 0) > 0 && summary.updated === 0;
-    if (totalFailure) {
+    if (
+      isTotalFailure({
+        processed: summary.processed ?? 0,
+        succeeded: summary.updated,
+        chaptersWritten: summary.total_chapters ?? 0,
+      })
+    ) {
       console.error(
         "\n❌ No series could be updated at all — failing the job so someone looks."
       );
