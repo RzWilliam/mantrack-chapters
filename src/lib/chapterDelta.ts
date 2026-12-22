@@ -55,12 +55,25 @@ export interface ChapterSelection {
 }
 
 /**
+ * Numéro tel que la base le stocke : la colonne est arrondie à 2 décimales.
+ *
+ * ⚠️ Sans cela, MangaDex 51.025 et 51.03 (Yuru Yuri) passent pour deux numéros
+ * distincts ici et n'en font qu'un en base ; et 51.025 ne serait jamais reconnu comme
+ * déjà enregistré. L'écriture `e2` arrondit la valeur DÉCIMALE, comme Postgres :
+ * `51.025 * 100` vaut 5102.499… en flottant et tomberait du mauvais côté.
+ */
+function storedNumber(chapterNumber: number): number {
+  return Number(`${Math.round(Number(`${chapterNumber}e2`))}e-2`) || chapterNumber;
+}
+
+/**
  * Ramène la liste d'une source à UNE entrée par numéro de chapitre.
  *
  * 🔴 Raison d'être : la clé unique est (source, série, numéro). Deux lignes de même
  * numéro dans un seul upsert font refuser TOUT le lot par Postgres (erreur 21000) :
  * la source perdait donc tous ses chapitres pour la série, à chaque run. Cas réel :
  * Weeb Central renumérote à chaque saison (« S1 - Chapter 1 », « S2 - Chapter 1 »).
+ * Les numéros sont comparés, et renvoyés, tels que la base les stocke.
  *
  * Quel lien garder :
  *  1. **celui déjà en base**, s'il est toujours proposé. C'est ce qui rend le choix
@@ -78,11 +91,11 @@ export function dedupeChapters(
 ): ScrapedChapter[] {
   const kept = new Map<number, ScrapedChapter>();
   for (const chapter of scraped) {
-    const current = kept.get(chapter.chapter_number);
+    const chapter_number = storedNumber(chapter.chapter_number);
+    const current = kept.get(chapter_number);
     const currentIsStored =
-      current !== undefined &&
-      existing?.get(chapter.chapter_number) === current.link;
-    if (!currentIsStored) kept.set(chapter.chapter_number, chapter);
+      current !== undefined && existing?.get(chapter_number) === current.link;
+    if (!currentIsStored) kept.set(chapter_number, { ...chapter, chapter_number });
   }
   return [...kept.values()];
 }

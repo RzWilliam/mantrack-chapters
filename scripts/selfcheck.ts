@@ -248,6 +248,11 @@ async function main(): Promise<void> {
     }
     check("lien stocké disparu de la source : remplacé par un lien proposé",
       links(dedupeChapters([season(2, 1), season(1, 1)], new Map([[1, "mort"]]))) === "s1-1");
+    const rounded = dedupeChapters([51.02, 51.025, 51.03].map(chapter), new Map());
+    check("🔴 numéros confondus par l'arrondi de la base (51.025 → 51.03) : un seul gardé",
+      rounded.map((c) => c.chapter_number).join() === "51.02,51.03" && links(rounded) === "l51.02,l51.03", rounded);
+    check("🔴 un numéro à 3 décimales déjà en base est reconnu, donc pas « nouveau » à chaque run",
+      selectChaptersToUpsert(dedupeChapters([chapter(7.125)], null), new Map([[7.13, "l7.125"]]), 0).toUpsert.length === 0);
     check("sans doublon : rien n'est retiré",
       links(dedupeChapters([season(1, 2), season(1, 1)], new Map())) === "s1-1,s1-2");
   }

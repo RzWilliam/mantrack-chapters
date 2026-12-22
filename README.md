@@ -169,7 +169,8 @@ issued: same rows, same index, `link` in addition to the number.
 The unique key is (source, series, number), and Postgres rejects a **whole batch** that holds the
 same key twice (error `21000`). Weeb Central restarts numbering every season ("S1 - Chapter 1",
 "S2 - Chapter 1"), so those series never got a single Weeb Central chapter. The list is now
-reduced to one entry per number (`dedupeChapters`):
+reduced to one entry per number (`dedupeChapters`), compared as the column stores it, rounded to
+2 decimals (MangaDex lists both 51.025 and 51.03 for one series):
 
 1. **the link already stored**, if the source still shows it — otherwise the row would look
    "revised" and be rewritten on every run;
