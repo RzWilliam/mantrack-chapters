@@ -25,6 +25,8 @@ process.env.SUPABASE_SERVICE_ROLE_KEY = "selfcheck";
 // Délai de repli MangaKatana raccourci : les assertions plus bas vérifient QUAND il
 // s'applique, pas sa durée. Lu à l'import du scraper, donc posé ici.
 process.env.MANGAKATANA_RETRY_DELAY_MS ||= "120";
+// Pas d'écart entre recherches par défaut : il est testé à part, avec sa propre valeur.
+process.env.MANGAKATANA_SEARCH_INTERVAL_MS = "0";
 
 let failures = 0;
 let passed = 0;
@@ -78,13 +80,21 @@ async function main(): Promise<void> {
   console.log("\n— Alertes : strictes par construction, sinon elles finissent coupées");
   const P = (provider: string, attempts: number, empty: number, errors: number) => ({
     provider, attempts, withChapters: attempts - empty - errors, empty, errors,
-    chapters: 0, medianMs: 1, p95Ms: 1, maxMs: 1,
+    chapters: 0, known: 0, knownEmpty: 0, medianMs: 1, p95Ms: 1, maxMs: 1,
   });
   check("échantillon < 50 tentatives : pas d'alerte", buildProviderAlerts([P("A", 49, 0, 49)]).length === 0);
   check("81 % d'erreurs sur 100 : alerte", buildProviderAlerts([P("A", 100, 0, 81)]).length === 1);
   check("80 % pile : pas d'alerte (seuil strict)", buildProviderAlerts([P("A", 100, 0, 80)]).length === 0);
   check("99 % de vides : alerte panne SILENCIEUSE", /silent breakage/.test(buildProviderAlerts([P("A", 100, 99, 0)])[0] ?? ""));
   check("source saine : rien", buildProviderAlerts([P("A", 500, 100, 0)]).length === 0);
+  // Chiffres réels du run du 2026-12-22 à 22 h 30 : 98 % et 96 % de vides, sens opposés.
+  const covered = (p: ReturnType<typeof P>, known: number, knownEmpty: number) => ({ ...p, known, knownEmpty });
+  check("🔴 MangaKatana, 185 vides sur 189 dont des séries qu'elle couvrait : alerte",
+    /already covers came back empty/.test(buildProviderAlerts([covered(P("MangaKatana", 189, 185, 0), 170, 166)])[0] ?? ""));
+  check("🔴 Rokari, 105 vides sur 109 mais petit catalogue : pas d'alerte",
+    buildProviderAlerts([covered(P("Rokari Comics", 109, 105, 0), 4, 0)]).length === 0);
+  check("moins de 20 séries couvertes : pas d'alerte", buildProviderAlerts([covered(P("A", 60, 19, 0), 19, 19)]).length === 0);
+  check("la moitié des séries couvertes, pile : pas d'alerte", buildProviderAlerts([covered(P("A", 100, 20, 0), 40, 20)]).length === 0);
 
   console.log("\n— Bilan de run");
   const baseSummary = {
@@ -317,7 +327,11 @@ async function main(): Promise<void> {
     const fakeDatabase = async (input: string | URL, init?: RequestInit) => {
       const url = new URL(String(input));
       const eq = (key: string) => (url.searchParams.get(key) ?? "").replace(/^eq\./, "");
-      if (url.pathname.endsWith("/providers")) return json({ id: eq("name"), name: eq("name") });
+      if (url.pathname.endsWith("/providers")) {
+        if (!url.searchParams.has("chapters.manga_id")) return json({ id: eq("name"), name: eq("name") });
+        const names = new Set([...rows.keys()].filter((key) => key.split("|")[1] === eq("chapters.manga_id")).map((key) => key.split("|")[0]));
+        return json([...names].map((name) => ({ name, chapters: [{ link: `lien-${name}` }] })));
+      }
       if (init?.method !== "POST") {
         const prefix = `${eq("provider_id")}|${eq("manga_id")}|`;
         return json([...rows].filter(([key]) => key.startsWith(prefix)).map(([, row]) => row));
@@ -341,10 +355,12 @@ async function main(): Promise<void> {
 
     const season = (s: number, n: number) => ({ ...chapter(n), link: `s${s}-${n}` });
     const outcome = (results: Array<{ provider: string; chapters: ScrapedChapter[] }>) => {
-      scraperManager.scrapeWithAllProviders = async () => ({
-        results, errors: [], attempted: results.length, skipped: [], busyMs: 1, waitedMs: 0,
-      });
+      scraperManager.scrapeWithAllProviders = async (...args) => {
+        knownLinks = args[5];
+        return { results, errors: [], attempted: results.length, skipped: [], busyMs: 1, waitedMs: 0 };
+      };
     };
+    let knownLinks: ReadonlyMap<string, string> | undefined;
     const service = new ChapterService();
     const run = () => service.updateChaptersFromAllProviders(1, "Série", "Manga", 1);
     try {
@@ -357,7 +373,10 @@ async function main(): Promise<void> {
         out.success && out.totalNewChapters === 4 && rows.size === 4, out);
       check("… et le lien gardé est celui de la première saison",
         rows.get("Weeb Central|1|1")?.link === "s1-1");
+      check("série inconnue : aucun lien transmis aux sources", knownLinks?.size === 0);
       out = await run();
+      check("🔴 série connue : un lien par source déjà en base est transmis",
+        knownLinks?.size === 2 && knownLinks.get("Weeb Central") === "lien-Weeb Central", [...(knownLinks ?? [])]);
       check("run suivant : aucune nouveauté, même lien",
         out.success && out.totalNewChapters === 0 && rows.get("Weeb Central|1|1")?.link === "s1-1", out);
 
@@ -663,10 +682,45 @@ async function main(): Promise<void> {
 
       stub(() => fakeResponse({ status: 200, body: "" }));
       startedAt = Date.now();
-      await new MangaKatanaScraper().scrapeChapters("Titre VO", undefined, undefined, "English Title");
+      const blankError = await new MangaKatanaScraper()
+        .scrapeChapters("Titre VO", undefined, undefined, "English Title")
+        .then(() => null, (error: Error) => error.message);
       const blankElapsed = Date.now() - startedAt;
       check("🔴 réponse BLANCHE : le délai anti-rate-limit s'applique encore",
         blankElapsed >= 100 && urls.length === 2, { blankElapsed, urls: urls.length });
+      check("🔴 encore blanche après le repli : une ERREUR, jamais « série absente »",
+        /rate limited/.test(blankError ?? ""), blankError);
+
+      // La recherche est limitée en débit par le site ; les pages de série non.
+      const starts: number[] = [];
+      stub(() => { starts.push(Date.now()); return fakeResponse({ status: 200, body: fullEmptyPage }); });
+      const spaced = new MangaKatanaScraper(60);
+      await Promise.all(["A", "B", "C"].map((t) => spaced.scrapeChapters(t)));
+      check("🔴 trois séries en parallèle : les recherches partent espacées, pas ensemble",
+        starts.length === 3 && starts[1] - starts[0] >= 55 && starts[2] - starts[0] >= 115, starts);
+
+      const known = "https://mangakatana.com/manga/x.1/c4";
+      stub(() => fakeResponse({ status: 200, body: mangaPage }));
+      let direct = await new MangaKatanaScraper().scrapeChapters("Titre VO", undefined, undefined, undefined, known);
+      check("🔴 série déjà en base : sa page est lue directement, sans recherche",
+        urls.join() === "https://mangakatana.com/manga/x.1" && direct.length === 1, urls);
+
+      stub((url) => url.includes("?search=")
+        ? fakeResponse({ status: 301, location: "https://mangakatana.com/manga/x.2" })
+        : url.endsWith("x.1") ? fakeResponse({ status: 404 }) : fakeResponse({ status: 200, body: mangaPage }));
+      direct = await new MangaKatanaScraper().scrapeChapters("English Title", undefined, undefined, undefined, known);
+      check("page connue disparue (404) : la recherche reprend la main",
+        direct.length === 1 && urls.some((u) => u.includes("?search=")), urls);
+
+      stub(() => fakeResponse({ status: 200, body: "" }));
+      const blankPage = await new MangaKatanaScraper().scrapeChapters("T", undefined, undefined, undefined, known)
+        .then(() => null, (error: Error) => error.message);
+      check("page connue blanche : une erreur, et pas de recherche en plus",
+        /rate limited/.test(blankPage ?? "") && urls.length === 1, { blankPage, urls });
+
+      stub(() => fakeResponse({ status: 200, body: fullEmptyPage }));
+      await new MangaKatanaScraper().scrapeChapters("T", undefined, undefined, undefined, "https://ailleurs.invalid/manga/x.1/c4");
+      check("lien d'un autre site : ignoré", urls.length === 1 && urls[0].includes("?search="), urls);
 
       stub((url) =>
         url.includes("?search=")

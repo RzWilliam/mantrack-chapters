@@ -270,7 +270,9 @@ A report nobody opens alerts nobody. Two mechanisms, deliberately unequal:
 
 - **`::warning::` annotations**, shown at the top of the run without opening the logs. Raised when
   a source crosses a threshold over at least 50 attempts: **>80% errors**, or **>98% empties** —
-  the signature of a silent breakage. Also raised when the circuit breaker opens, and as soon as
+  the signature of a silent breakage. Also raised when **more than half of the series a source already
+  covers** (at least 20) come back empty: a raw empty rate can't tell MangaKatana broken at 95% from
+  Rokari Comics healthy at 96% with its small catalogue. Also raised when the circuit breaker opens, and as soon as
   the database refuses to store chapters.
 - **The job fails (red, notification)** in exactly one case: the run had work to do and **not a
   single series** could be updated, with no chapter written either. Nothing else. The workflow fires 48 times a day; an alert that
@@ -286,6 +288,21 @@ trade.
 ⚠️ A series is a **success** only if at least one source answered *without throwing*. "Found in no
 provider" stays a success — the series is legitimately absent, and failing it would re-scrape it
 forever. "Every source threw" is a failure: no timestamp advanced, retried next run.
+
+## MangaKatana — its search is rate limited
+
+Past roughly one search every 3s per address, MangaKatana answers **200 with an empty body**. The cron
+used to send several per second, so ~95% of series came back empty, from at least 2026-09-28 (older
+logs have expired) to 2026-12-22, and read as "not found here". Three rules now:
+
+- **a series already stored skips the search**: its page address is derived from a stored chapter link
+  (`fetchKnownLinks`). That covers most of the tracked series;
+- **searches are spaced** by `MANGAKATANA_SEARCH_INTERVAL_MS` (4s by default), across all series;
+- **a blank page is an error, not an empty result**, so it shows up in `Errors` and the circuit breaker
+  stops insisting.
+
+Series pages showed no such limit in our checks. If they start coming back blank, slow down; don't try
+to get around it.
 
 ## Adding a WordPress site — config only, no new file
 
