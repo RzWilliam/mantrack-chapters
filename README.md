@@ -167,17 +167,22 @@ issued: same rows, same index, `link` in addition to the number.
 ### One row per chapter number
 
 The unique key is (source, series, number), and Postgres rejects a **whole batch** that holds the
-same key twice (error `21000`). Weeb Central restarts numbering every season ("S1 - Chapter 1",
-"S2 - Chapter 1"), so those series never got a single Weeb Central chapter. The list is now
+same key twice (error `21000`): the source then loses every chapter of that series. It happens when
+a source lists "Prologue 1" and "Chapter 1", or restarts numbering each season. The list is now
 reduced to one entry per number (`dedupeChapters`), compared as the column stores it, rounded to
 2 decimals (MangaDex lists both 51.025 and 51.03 for one series):
 
 1. **the link already stored**, if the source still shows it — otherwise the row would look
    "revised" and be rewritten on every run;
-2. otherwise **the last one listed**. Weeb Central lists newest first, so this keeps the first
-   season whole, and a season added later at the top doesn't change the pick.
+2. otherwise **the last one listed**. Weeb Central lists newest first, so a later addition at the top
+   doesn't change the pick.
 
-> ⚠️ The other seasons' chapters sharing that number are not stored: the key has no room for them.
+> 🔴 **Weeb Central seasons that restart numbering are dropped whole** (`dropRestartedSeasons`). After
+> an 80-chapter season 1, "S2 - Chapter 81" is really about chapter 161: storing it as 81 would open
+> the wrong chapter. As soon as a season's numbers overlap the previous ones, it and every later
+> season are ignored. Seasons that *continue* the numbering are kept. A missing link beats a wrong one.
+> Likewise, "Prologue 1" never takes the place of "Chapter 1": on a clash, the series' most common
+> label wins (`preferMainLabel`).
 
 If anything looks off, `CHAPTER_DELTA_UPSERT=0` restores the previous behaviour without a
 deploy. A failed read also falls back to a full upsert on its own — when in doubt the code

@@ -72,16 +72,16 @@ function storedNumber(chapterNumber: number): number {
  * 🔴 Raison d'être : la clé unique est (source, série, numéro). Deux lignes de même
  * numéro dans un seul upsert font refuser TOUT le lot par Postgres (erreur 21000) :
  * la source perdait donc tous ses chapitres pour la série, à chaque run. Cas réel :
- * Weeb Central renumérote à chaque saison (« S1 - Chapter 1 », « S2 - Chapter 1 »).
- * Les numéros sont comparés, et renvoyés, tels que la base les stocke.
+ * MangaDex liste 51.025 et 51.03 (Yuru Yuri), que la base arrondit au même numéro.
+ * Les saisons et prologues de Weeb Central qui recommencent à 1 sont écartés avant,
+ * par le scraper (`dropRestartedSeasons`, `preferMainLabel`). Les numéros sont comparés, et renvoyés, tels que la base les stocke.
  *
  * Quel lien garder :
  *  1. **celui déjà en base**, s'il est toujours proposé. C'est ce qui rend le choix
  *     stable : sans cela, `selectChaptersToUpsert` verrait un lien « révisé » et la
  *     ligne serait réécrite à chaque run ;
  *  2. sinon **le dernier listé**. Weeb Central liste du plus récent au plus ancien :
- *     on garde donc la première saison en entier plutôt qu'un mélange, et une saison
- *     ajoutée plus tard en tête de liste ne change pas le choix.
+ *     un ajout ultérieur en tête de liste ne change donc pas le choix.
  *
  * @param existing - lien déjà stocké par numéro, ou `null` si la lecture a échoué
  */

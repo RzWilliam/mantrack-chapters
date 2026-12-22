@@ -223,7 +223,49 @@ async function main(): Promise<void> {
     check("sonde `relinked` : ignore la fenêtre, qui réécrit de toute façon", r.toUpsert.length === 5 && r.relinked === 0, r);
   }
 
-  // Weeb Central renumérote à chaque saison et liste du plus récent au plus ancien.
+  console.log("\n— Weeb Central : une saison qui recommence sa numérotation est ignorée");
+  {
+    const { dropRestartedSeasons, preferMainLabel, WeebCentralScraper } = await import("../src/scrapers/weebCentralScraper");
+    const list = (prefix: string, from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => ({ title: `${prefix} ${from + i}`, chapter_number: from + i }));
+    const summary = (chapters: Array<{ title: string }>) =>
+      [...new Set(chapters.map((c) => c.title.replace(/ \d+$/, "")))].join() + ` ${chapters.length}`;
+
+    check("🔴 S2 recommence à 1 : ignorée EN ENTIER, y compris ses numéros au-delà de la S1",
+      summary(dropRestartedSeasons([...list("S2 - Chapter", 1, 100), ...list("S1 - Chapter", 1, 80)])) === "S1 - Chapter 80");
+    check("première saison sans mention : même règle",
+      summary(dropRestartedSeasons([...list("S2 - Episode", 1, 21), ...list("Episode", 1, 86)])) === "Episode 86");
+    check("🔴 S2 qui continue la numérotation : tout est gardé",
+      dropRestartedSeasons([...list("S2 - Chapter", 81, 120), ...list("S1 - Chapter", 1, 80)]).length === 120);
+    check("S2 continue mais S3 recommence : S1 et S2 gardées",
+      summary(dropRestartedSeasons([...list("S3 - Chapter", 1, 200), ...list("S2 - Chapter", 81, 120), ...list("S1 - Chapter", 1, 80)])) === "S2 - Chapter,S1 - Chapter 120");
+    check("une saison écartée écarte aussi les suivantes",
+      summary(dropRestartedSeasons([...list("S3 - Chapter", 101, 150), ...list("S2 - Chapter", 1, 100), ...list("S1 - Chapter", 1, 80)])) === "S1 - Chapter 80");
+    check("sans saison : rien n'est retiré, même avec un numéro en double",
+      dropRestartedSeasons([...list("Prologue", 1, 16), ...list("Chapter", 1, 20)]).length === 36);
+
+    check("🔴 « Prologue 1 » ne prend pas la place de « Chapter 1 » (Berserk)",
+      summary(preferMainLabel([...list("Chapter", 1, 20), ...list("Prologue", 1, 16)])) === "Chapter 20");
+    check("un autre libellé aux numéros inédits est gardé (One Punch-Man)",
+      summary(preferMainLabel([...list("Official Scans", 169, 180), ...list("Punch", 1, 175)])) === "Official Scans,Punch 180");
+
+    // Bout en bout, sur le vrai scraper : seul le client HTTP est doublé.
+    const scraper = new WeebCentralScraper();
+    const page = (titles: string[]) => titles.map((title, i) =>
+      `<a href="https://weebcentral.com/chapters/ID${i}"><span class="grow"><span>${title}</span></span></a>`).join("");
+    (scraper as unknown as { got(): Promise<unknown> }).got = async () => ({
+      get: async (url: string) => ({
+        body: url.includes("/search/")
+          ? `<article class="bg-base-300"><section><a href="https://weebcentral.com/series/X/T"><span class="text-ellipsis">Titre</span></a></section></article>`
+          : page(["S2 - Chapter 3", "S2 - Chapter 2", "S2 - Chapter 1", "S1 - Chapter 2", "S1 - Chapter 1"]),
+      }),
+    });
+    const out = await scraper.scrapeChapters("Titre");
+    check("🔴 scraper complet : seuls les liens de la S1 sortent",
+      out.map((c) => `${c.chapter_number}=${c.link.split("/").pop()}`).join() === "1=ID4,2=ID3" && !("title" in out[0]), out);
+  }
+
+  // Une source liste du plus récent au plus ancien : ici, trois versions du chapitre 1.
   console.log("\n— Numéro en double chez une source : un seul gardé, toujours le même");
   {
     const season = (s: number, n: number) =>
