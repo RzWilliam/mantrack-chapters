@@ -285,7 +285,7 @@ A report nobody opens alerts nobody. Two mechanisms, deliberately unequal:
 
 - **`::warning::` annotations**, shown at the top of the run without opening the logs. Raised when
   a source crosses a threshold over at least 50 attempts: **>80% errors**, or **>98% empties** —
-  the signature of a silent breakage. Also raised when **more than half of the series a source already
+  the signature of a silent breakage, unless every series the source already covers still answers. Also raised when **more than half of the series a source already
   covers** (at least 20) come back empty: a raw empty rate can't tell MangaKatana broken at 95% from
   Rokari Comics healthy at 96% with its small catalogue. Also raised when the circuit breaker opens, and as soon as
   the database refuses to store chapters.

@@ -300,6 +300,9 @@ export function buildProviderAlerts(
       continue;
     }
 
+    // Tout ce que la source couvre répond encore : c'est un petit catalogue, pas une panne.
+    if (p.known > 0 && p.knownEmpty === 0) continue;
+
     const emptyRate = p.empty / p.attempts;
     if (emptyRate > ALERT_EMPTY_RATE) {
       alerts.push(
