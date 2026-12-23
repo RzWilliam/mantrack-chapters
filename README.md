@@ -330,20 +330,25 @@ refuses us (403, or 429 twice), or when at least 10 series and 20% of the batch 
 A series that becomes "Finished" or "Discontinued" stays in the chapters cron for a while if chapters are
 missing: see *Refresh cadence*.
 
-## MangaKatana — its search is rate limited
+## MangaKatana — it is rate limited, twice
 
 Past roughly one search every 3s per address, MangaKatana answers **200 with an empty body**. The cron
 used to send several per second, so ~95% of series came back empty, from at least 2026-09-28 (older
-logs have expired) to 2026-12-22, and read as "not found here". Three rules now:
+logs have expired) to 2026-12-22, and read as "not found here".
+
+A second limit covers **every request**: about 90 per 120s window per address. Past it, everything
+comes back blank until the window ends, series pages included. Cron logs show it plainly: successes stop
+around the 90th request, then resume every ~121s. Four rules now:
 
 - **a series already stored skips the search**: its page address is derived from a stored chapter link
   (`fetchKnownLinks`). That covers most of the tracked series;
 - **searches are spaced** by `MANGAKATANA_SEARCH_INTERVAL_MS` (4s by default), across all series;
+- **all requests are spaced** by `MANGAKATANA_REQUEST_INTERVAL_MS` (1.6s by default, 75 per window), pages
+  included. MangaKatana therefore sets the pace of large runs: an estimated 7 minutes for 190 series;
 - **a blank page is an error, not an empty result**, so it shows up in `Errors` and the circuit breaker
   stops insisting.
 
-Series pages showed no such limit in our checks. If they start coming back blank, slow down; don't try
-to get around it.
+If pages come back blank again, slow down; don't try to get around it.
 
 ## Adding a WordPress site — config only, no new file
 

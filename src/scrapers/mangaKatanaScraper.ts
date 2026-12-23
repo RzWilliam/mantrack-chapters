@@ -36,14 +36,25 @@ const BLANK_RETRY_DELAY_MS =
  * 🔴 MangaKatana limite le débit de sa recherche : au-delà d'environ une toutes les
  * 3 s par adresse, elle répond 200 avec un corps vide (mesuré le 2026-12-22 : vide à
  * 1,6 s d'écart, complète à 3,2 s). Le cron en lançait plusieurs par seconde : ~95 %
- * des séries revenaient vides, et passaient pour absentes. Les pages de série, elles,
- * n'ont pas montré cette limite.
+ * des séries revenaient vides, et passaient pour absentes.
  */
-const SEARCH_INTERVAL_MS = (() => {
-  const raw = process.env.MANGAKATANA_SEARCH_INTERVAL_MS?.trim();
+const SEARCH_INTERVAL_MS = intervalFromEnv("MANGAKATANA_SEARCH_INTERVAL_MS", 4_000);
+
+/**
+ * Écart minimal entre deux REQUÊTES, recherches et pages confondues.
+ *
+ * 🔴 Seconde limite, relevée dans les journaux du cron : environ 90 requêtes par
+ * fenêtre de 120 s et par adresse. Au-delà, tout revient vide jusqu'à la fin de la
+ * fenêtre, pages de série comprises. À 1,6 s, on en envoie 75.
+ */
+const REQUEST_INTERVAL_MS = intervalFromEnv("MANGAKATANA_REQUEST_INTERVAL_MS", 1_600);
+
+/** Une chaîne vide compte comme « non renseigné », 0 désactive l'écart. */
+function intervalFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
   const parsed = Number(raw);
-  return raw && Number.isFinite(parsed) && parsed >= 0 ? parsed : 4_000;
-})();
+  return raw && Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
 
 export interface MangaKatanaSearchResult {
   title: string;
@@ -72,8 +83,13 @@ export class MangaKatanaScraper {
   private baseUrl = "https://mangakatana.com";
   /** Date à partir de laquelle la prochaine recherche peut partir. */
   private nextSearchAt = 0;
+  /** Date à partir de laquelle la prochaine requête, quelle qu'elle soit, peut partir. */
+  private nextRequestAt = 0;
 
-  constructor(private readonly searchIntervalMs = SEARCH_INTERVAL_MS) {}
+  constructor(
+    private readonly searchIntervalMs = SEARCH_INTERVAL_MS,
+    private readonly requestIntervalMs = REQUEST_INTERVAL_MS
+  ) {}
 
   /**
    * Helper method to add delay between requests
@@ -83,13 +99,14 @@ export class MangaKatanaScraper {
   }
 
   /**
-   * Attend le prochain créneau de recherche. Le créneau est réservé AVANT d'attendre :
-   * des séries traitées en parallèle se mettent en file au lieu de partir ensemble.
+   * Attend le prochain créneau. Le créneau est réservé AVANT d'attendre : des séries
+   * traitées en parallèle se mettent en file au lieu de partir ensemble.
    */
-  private async waitForSearchSlot(): Promise<void> {
+  private async waitForSlot(kind: "search" | "page"): Promise<void> {
     const now = Date.now();
-    const slot = Math.max(now, this.nextSearchAt);
-    this.nextSearchAt = slot + this.searchIntervalMs;
+    const slot = Math.max(now, this.nextRequestAt, kind === "search" ? this.nextSearchAt : 0);
+    this.nextRequestAt = slot + this.requestIntervalMs;
+    if (kind === "search") this.nextSearchAt = slot + this.searchIntervalMs;
     if (slot > now) await this.sleep(slot - now);
   }
 
@@ -204,7 +221,7 @@ export class MangaKatanaScraper {
         searchQuery
       )}&search_by=book_name`;
 
-      await this.waitForSearchSlot();
+      await this.waitForSlot("search");
       console.log(`Searching MangaKatana: ${searchUrl}`);
 
       const response = await fetch(searchUrl, {
@@ -436,6 +453,7 @@ export class MangaKatanaScraper {
     allTitleVariants?: string[]
   ): Promise<{ matched: boolean; html: string | null }> {
     try {
+      await this.waitForSlot("page");
       console.log(`[DEBUG] Verifying manga match for: ${mangaUrl}`);
       
       const response = await fetch(mangaUrl, {
@@ -527,6 +545,7 @@ export class MangaKatanaScraper {
     { missingIsEmpty = false } = {}
   ): Promise<ScrapedChapter[]> {
     try {
+      await this.waitForSlot("page");
       console.log(`Fetching chapters from: ${mangaUrl}`);
 
       const response = await fetch(mangaUrl, {

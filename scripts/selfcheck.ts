@@ -25,8 +25,9 @@ process.env.SUPABASE_SERVICE_ROLE_KEY = "selfcheck";
 // Délai de repli MangaKatana raccourci : les assertions plus bas vérifient QUAND il
 // s'applique, pas sa durée. Lu à l'import du scraper, donc posé ici.
 process.env.MANGAKATANA_RETRY_DELAY_MS ||= "120";
-// Pas d'écart entre recherches par défaut : il est testé à part, avec sa propre valeur.
+// Pas d'écart entre requêtes par défaut : il est testé à part, avec ses propres valeurs.
 process.env.MANGAKATANA_SEARCH_INTERVAL_MS = "0";
+process.env.MANGAKATANA_REQUEST_INTERVAL_MS = "0";
 
 let failures = 0;
 let passed = 0;
@@ -749,13 +750,29 @@ async function main(): Promise<void> {
       check("🔴 encore blanche après le repli : une ERREUR, jamais « série absente »",
         /rate limited/.test(blankError ?? ""), blankError);
 
-      // La recherche est limitée en débit par le site ; les pages de série non.
+      // Le site limite le débit de sa recherche, et le total des requêtes.
       const starts: number[] = [];
       stub(() => { starts.push(Date.now()); return fakeResponse({ status: 200, body: fullEmptyPage }); });
       const spaced = new MangaKatanaScraper(60);
       await Promise.all(["A", "B", "C"].map((t) => spaced.scrapeChapters(t)));
       check("🔴 trois séries en parallèle : les recherches partent espacées, pas ensemble",
         starts.length === 3 && starts[1] - starts[0] >= 55 && starts[2] - starts[0] >= 115, starts);
+
+      starts.length = 0;
+      stub((url) => {
+        starts.push(Date.now());
+        return url.includes("?search=")
+          ? fakeResponse({ status: 301, location: "https://mangakatana.com/manga/x.2" })
+          : fakeResponse({ status: 200, body: mangaPage });
+      });
+      const paced = new MangaKatanaScraper(0, 60);
+      await Promise.all([
+        paced.scrapeChapters("A", undefined, undefined, undefined, "https://mangakatana.com/manga/a.1/c1"),
+        paced.scrapeChapters("B", undefined, undefined, undefined, "https://mangakatana.com/manga/b.1/c1"),
+        paced.scrapeChapters("English Title"),
+      ]);
+      check("🔴 pages, recherche et vérification partagent la même file : jamais deux requêtes ensemble",
+        starts.length === 4 && starts.every((t, i) => t - starts[0] >= i * 60 - 5), starts);
 
       const known = "https://mangakatana.com/manga/x.1/c4";
       stub(() => fakeResponse({ status: 200, body: mangaPage }));
