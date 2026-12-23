@@ -137,7 +137,7 @@ export function buildRunSummary(input: RunSummaryInput): string[] {
       input.tierBreakdown.length
         ? "per-tier cadence"
         : `>${input.updateIntervalHours}h`
-    }, excl. Finished/Discontinued) | ${input.needingUpdate} |`,
+    }, excl. ended series we have in full) | ${input.needingUpdate} |`,
     `| Processed this run | ${input.processed}${
       input.skippedForDeadline
         ? ` (${input.skippedForDeadline} left for the next run — deadline reached)`

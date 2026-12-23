@@ -42,6 +42,7 @@ src/
 │   ├── scraperStats.ts       per-provider timings, collected by the cron only
 │   ├── semaphore.ts          per-source concurrency limit
 │   ├── refreshTiers.ts       adaptive cadence — how often a series is re-scraped
+│   ├── endedSeries.ts        ended series still missing their last chapters
 │   ├── chapterDelta.ts       which chapters actually need writing
 │   └── runSummary.ts         the run report written to $GITHUB_STEP_SUMMARY
 ├── scrapers/
@@ -123,6 +124,11 @@ and it costs no freshness where freshness matters. Two deliberate guardrails:
   chapter. The two days of slack absorb that;
 - **the tier resets on its own** — `last_chapter_at` is the newest chapter we've *seen*, so a
   new chapter drops the series straight back into `active`.
+
+**Ended series.** A "Finished" or "Discontinued" series is no longer scraped, with one exception: it
+ended less than 180 days ago and no source has reached MyAnimeList's chapter count. It is then scraped
+at the slowest tier (`src/lib/endedSeries.ts`). The 180 days guarantee an exit when a source numbers
+its chapters differently.
 
 This needs one RPC in Supabase, `get_chapters_manga_activity()`, returning
 `(manga_id bigint, last_chapter_at timestamptz)` — the newest `chapters.created_at` per series,
@@ -321,8 +327,8 @@ after 7 days if it has chapters and is still running, after 30 days otherwise.
 **When it fails.** The job goes red after 10 failures or 10 unknown series in a row, as soon as the API
 refuses us (403, or 429 twice), or when at least 10 series and 20% of the batch failed.
 
-> ⚠️ A series that becomes "Finished" or "Discontinued" leaves the chapters cron, even if our sources
-> had not caught up with its last chapters.
+A series that becomes "Finished" or "Discontinued" stays in the chapters cron for a while if chapters are
+missing: see *Refresh cadence*.
 
 ## MangaKatana — its search is rate limited
 

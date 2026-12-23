@@ -275,6 +275,39 @@ async function main(): Promise<void> {
       out.map((c) => `${c.chapter_number}=${c.link.split("/").pop()}`).join() === "1=ID4,2=ID3" && !("title" in out[0]), out);
   }
 
+  console.log("\n— Séries terminées : suivies tant qu'il manque des chapitres, avec une fin");
+  {
+    const { listEndedBehind, ENDED_FOLLOW_DAYS } = await import("../src/lib/endedSeries");
+    const now = Date.parse("2026-12-23T00:00:00Z");
+    const filters: string[] = [];
+    const db = {
+      from: (table: string) => {
+        let mangaId = 0;
+        let total = 0;
+        const query: Record<string, unknown> = {};
+        for (const name of ["select", "in", "gt", "or", "limit"]) query[name] = () => query;
+        query.eq = (_: string, id: number) => ((mangaId = id), query);
+        query.gte = (column: string, value: string | number) => {
+          filters.push(`${column}>=${value}`);
+          total = Number(value);
+          return query;
+        };
+        query.then = (resolve: (value: unknown) => void) =>
+          resolve({
+            error: null,
+            data: table === "mangas"
+              ? [{ mal_id: 1, chapters: 163 }, { mal_id: 2, chapters: 40 }]
+              : ({ 1: [161], 2: [41] } as Record<number, number[]>)[mangaId].filter((n) => n >= total),
+          });
+        return query;
+      },
+    };
+    const behind = await listEndedBehind(db as never, [1, 2], "mal_id", 24, now);
+    check("il manque la fin → suivie ; tout est là → sortie", behind.map((s) => s.mal_id).join() === "1", behind);
+    check("🔴 la date de fin borne le suivi, même si l'écart ne se comble jamais",
+      ENDED_FOLLOW_DAYS === 180 && filters[0] === "published_to>=2026-06-26", filters);
+  }
+
   console.log("\n— Weeb Central : un titre d'un seul mot n'attrape pas une autre série");
   {
     const { WeebCentralScraper } = await import("../src/scrapers/weebCentralScraper");
