@@ -275,6 +275,31 @@ async function main(): Promise<void> {
       out.map((c) => `${c.chapter_number}=${c.link.split("/").pop()}`).join() === "1=ID4,2=ID3" && !("title" in out[0]), out);
   }
 
+  console.log("\n— Weeb Central : un titre d'un seul mot n'attrape pas une autre série");
+  {
+    const { WeebCentralScraper } = await import("../src/scrapers/weebCentralScraper");
+    const scraper = new WeebCentralScraper() as unknown as {
+      findBestMatch(title: string, results: { id: string; title: string }[], others?: string[]): { title: string } | null;
+    };
+    const match = (title: string, results: string[], others?: string[]) =>
+      scraper.findBestMatch(title, results.map((t) => ({ id: t, title: t })), others)?.title ?? null;
+
+    check("🔴 « X » n'est pas Hunter x Hunter",
+      match("X", ["Hunter x Hunter", "xxxHOLIC", "XBlade", "Melty Blood X"], ["X", "X/1999"]) === null);
+    check("« X » est trouvé sous son autre titre", match("X", ["Hunter x Hunter", "X/1999"], ["X", "X/1999"]) === "X/1999");
+    check("🔴 ni une suite, ni un mot plus long, ni un titre réduit à un mot par ses symboles",
+      match("Major", ["Major 2nd"]) === null && match("Bless", ["Konosuba: God's Blessing on This Wonderful World!"]) === null &&
+      match("½ Prince", ["The Prince of Tennis"]) === null);
+    check("un sous-titre ou un auteur entre parenthèses reste accepté",
+      match("Genshiken", ["Genshiken - The Society for the Study of Modern Visual Culture"]) !== null &&
+      match("Innocent", ["Tokyo Innocent", "Innocent (SAKAMOTO Shinichi)"]) === "Innocent (SAKAMOTO Shinichi)");
+    check("à défaut, le titre d'origine sert (Reborn!)",
+      match("Reborn!", ["Katekyo Hitman Reborn!"], ["Katekyou Hitman Reborn!"]) === "Katekyo Hitman Reborn!");
+    check("🔴 un titre sans lettre latine ne correspond pas à tout", match("僕", ["Berserk"]) === null);
+    check("les titres de plusieurs mots gardent la similarité",
+      match("Pick Me Up", ["Pick Me Up, Infinite Gacha"]) !== null && match("Mirai Nikki", ["Berserk"]) === null);
+  }
+
   // Une source liste du plus récent au plus ancien : ici, trois versions du chapitre 1.
   console.log("\n— Numéro en double chez une source : un seul gardé, toujours le même");
   {
