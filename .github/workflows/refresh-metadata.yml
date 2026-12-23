@@ -1,0 +1,46 @@
+name: Refresh Series Metadata
+
+# Met à jour les infos MyAnimeList des séries (statut, note, genres…). Voir README.md,
+# « Series metadata ». Indépendant du cron des chapitres : autre workflow, autre groupe de
+# concurrence, autres colonnes.
+on:
+  # Part à la fin de chaque passage du cron des chapitres, lui-même appelé toutes les
+  # 30 min par cron-job.org. Pas de `schedule` : mesuré ici sur 100 déclenchements
+  # « horaires », GitHub n'en lance qu'un toutes les 8 h environ.
+  workflow_run:
+    workflows: ['Update Manga Chapters']
+    types: [completed]
+
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: 'Séries à traiter (vide = 1200)'
+        required: false
+        default: ''
+
+# Un passage dure jusqu'à 25 min pendant le rattrapage : le déclenchement suivant attend.
+concurrency:
+  group: refresh-metadata
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  refresh-metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - name: Refresh metadata
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          METADATA_BATCH_SIZE: ${{ github.event.inputs.batch_size }}
+        run: npm run cron:refresh-metadata
