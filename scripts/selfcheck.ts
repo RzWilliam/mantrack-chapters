@@ -94,6 +94,10 @@ async function main(): Promise<void> {
     /already covers came back empty/.test(buildProviderAlerts([covered(P("MangaKatana", 189, 185, 0), 170, 166)])[0] ?? ""));
   check("🔴 Rokari, 105 vides sur 109 mais petit catalogue : pas d'alerte",
     buildProviderAlerts([covered(P("Rokari Comics", 109, 105, 0), 4, 0)]).length === 0);
+  check("🔴 Rokari, 92 vides sur 93 mais sa seule série couverte répond : pas d'alerte",
+    buildProviderAlerts([covered(P("Rokari Comics", 93, 92, 0), 1, 0)]).length === 0);
+  check("99 % de vides et la seule série couverte ne répond plus : alerte",
+    buildProviderAlerts([covered(P("A", 93, 92, 0), 1, 1)]).length === 1);
   check("moins de 20 séries couvertes : pas d'alerte", buildProviderAlerts([covered(P("A", 60, 19, 0), 19, 19)]).length === 0);
   check("la moitié des séries couvertes, pile : pas d'alerte", buildProviderAlerts([covered(P("A", 100, 20, 0), 40, 20)]).length === 0);
 
