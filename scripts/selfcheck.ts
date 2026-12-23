@@ -275,6 +275,64 @@ async function main(): Promise<void> {
       out.map((c) => `${c.chapter_number}=${c.link.split("/").pop()}`).join() === "1=ID4,2=ID3" && !("title" in out[0]), out);
   }
 
+  console.log("\n— Séries terminées : suivies tant qu'il manque des chapitres, avec une fin");
+  {
+    const { listEndedBehind, ENDED_FOLLOW_DAYS } = await import("../src/lib/endedSeries");
+    const now = Date.parse("2026-12-23T00:00:00Z");
+    const filters: string[] = [];
+    const db = {
+      from: (table: string) => {
+        let mangaId = 0;
+        let total = 0;
+        const query: Record<string, unknown> = {};
+        for (const name of ["select", "in", "gt", "or", "limit"]) query[name] = () => query;
+        query.eq = (_: string, id: number) => ((mangaId = id), query);
+        query.gte = (column: string, value: string | number) => {
+          filters.push(`${column}>=${value}`);
+          total = Number(value);
+          return query;
+        };
+        query.then = (resolve: (value: unknown) => void) =>
+          resolve({
+            error: null,
+            data: table === "mangas"
+              ? [{ mal_id: 1, chapters: 163 }, { mal_id: 2, chapters: 40 }]
+              : ({ 1: [161], 2: [41] } as Record<number, number[]>)[mangaId].filter((n) => n >= total),
+          });
+        return query;
+      },
+    };
+    const behind = await listEndedBehind(db as never, [1, 2], "mal_id", 24, now);
+    check("il manque la fin → suivie ; tout est là → sortie", behind.map((s) => s.mal_id).join() === "1", behind);
+    check("🔴 la date de fin borne le suivi, même si l'écart ne se comble jamais",
+      ENDED_FOLLOW_DAYS === 180 && filters[0] === "published_to>=2026-06-26", filters);
+  }
+
+  console.log("\n— Weeb Central : un titre d'un seul mot n'attrape pas une autre série");
+  {
+    const { WeebCentralScraper } = await import("../src/scrapers/weebCentralScraper");
+    const scraper = new WeebCentralScraper() as unknown as {
+      findBestMatch(title: string, results: { id: string; title: string }[], others?: string[]): { title: string } | null;
+    };
+    const match = (title: string, results: string[], others?: string[]) =>
+      scraper.findBestMatch(title, results.map((t) => ({ id: t, title: t })), others)?.title ?? null;
+
+    check("🔴 « X » n'est pas Hunter x Hunter",
+      match("X", ["Hunter x Hunter", "xxxHOLIC", "XBlade", "Melty Blood X"], ["X", "X/1999"]) === null);
+    check("« X » est trouvé sous son autre titre", match("X", ["Hunter x Hunter", "X/1999"], ["X", "X/1999"]) === "X/1999");
+    check("🔴 ni une suite, ni un mot plus long, ni un titre réduit à un mot par ses symboles",
+      match("Major", ["Major 2nd"]) === null && match("Bless", ["Konosuba: God's Blessing on This Wonderful World!"]) === null &&
+      match("½ Prince", ["The Prince of Tennis"]) === null);
+    check("un sous-titre ou un auteur entre parenthèses reste accepté",
+      match("Genshiken", ["Genshiken - The Society for the Study of Modern Visual Culture"]) !== null &&
+      match("Innocent", ["Tokyo Innocent", "Innocent (SAKAMOTO Shinichi)"]) === "Innocent (SAKAMOTO Shinichi)");
+    check("à défaut, le titre d'origine sert (Reborn!)",
+      match("Reborn!", ["Katekyo Hitman Reborn!"], ["Katekyou Hitman Reborn!"]) === "Katekyo Hitman Reborn!");
+    check("🔴 un titre sans lettre latine ne correspond pas à tout", match("僕", ["Berserk"]) === null);
+    check("les titres de plusieurs mots gardent la similarité",
+      match("Pick Me Up", ["Pick Me Up, Infinite Gacha"]) !== null && match("Mirai Nikki", ["Berserk"]) === null);
+  }
+
   // Une source liste du plus récent au plus ancien : ici, trois versions du chapitre 1.
   console.log("\n— Numéro en double chez une source : un seul gardé, toujours le même");
   {

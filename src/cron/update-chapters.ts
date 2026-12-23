@@ -24,6 +24,7 @@ import { supabaseAdmin } from "../lib/supabaseAdmin";
 import { ChapterService } from "../chapterService";
 import { scraperManager } from "../scrapers/scraperManager";
 import { scraperStats } from "../lib/scraperStats";
+import { listEndedBehind } from "../lib/endedSeries";
 import {
   buildProviderAlerts,
   buildRunSummary,
@@ -235,6 +236,9 @@ interface MangaToUpdate {
   title_synonyms: string[] | null;
 }
 
+const MANGA_COLUMNS =
+  "id, mal_id, title, title_english, type, status, last_chapters_update, title_synonyms";
+
 interface UpdateResult {
   manga_id: number;
   title: string;
@@ -343,7 +347,7 @@ async function updateChapters(): Promise<RunOutcome> {
     // Filtre poussé côté SQL (moins de données transférées, pas de filtrage JS) :
     //   - a des chapitres (mal_id ∈ uniqueMangaIds)
     //   - jamais mis à jour OU dernière mise à jour plus vieille que SON palier
-    //   - statut ≠ "Finished" / "Discontinued"
+    //   - statut ≠ "Finished" / "Discontinued" (sauf fin récente, cf. listEndedBehind)
     // Découpé en lots de IN_CHUNK_SIZE ids : borne l'URL du filtre `.in()` et
     // garantit chaque réponse sous la limite de 1000 lignes de PostgREST.
     //
@@ -378,9 +382,7 @@ async function updateChapters(): Promise<RunOutcome> {
         const chunk = tierIds.slice(i, i + IN_CHUNK_SIZE);
         const { data: mangasToUpdate, error: fetchError } = await supabaseAdmin
           .from("mangas")
-          .select(
-            "id, mal_id, title, title_english, type, status, last_chapters_update, title_synonyms"
-          )
+          .select(MANGA_COLUMNS)
           .in("mal_id", chunk)
           .not("status", "in", '("Finished","Discontinued")')
           .or(
@@ -394,6 +396,21 @@ async function updateChapters(): Promise<RunOutcome> {
 
         mangasNeedingUpdate.push(...((mangasToUpdate as MangaToUpdate[]) || []));
       }
+    }
+
+    // Un confort : une panne ici ne doit pas priver les séries en cours de leur passage.
+    try {
+      const ended = await listEndedBehind<MangaToUpdate>(
+        supabaseAdmin,
+        uniqueMangaIds,
+        MANGA_COLUMNS,
+        TIERS[TIERS.length - 1].intervalHours,
+        now
+      );
+      if (ended.length > 0) console.log(`🏁 ${ended.length} ended series still missing chapters`);
+      mangasNeedingUpdate.push(...ended);
+    } catch (error) {
+      console.warn(`⚠️ Ended series skipped: ${error instanceof Error ? error.message : error}`);
     }
 
     // Les plus périmées d'abord (jamais mises à jour en tête). L'ordre venait jusqu'ici

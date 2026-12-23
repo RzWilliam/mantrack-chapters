@@ -19,8 +19,9 @@
   ],
   "scripts": {
     "cron:update-chapters": "tsx src/cron/update-chapters.ts",
+    "cron:refresh-metadata": "tsx src/cron/refresh-metadata.ts",
     "typecheck": "tsc --noEmit",
-    "selfcheck": "tsx scripts/selfcheck.ts"
+    "selfcheck": "tsx scripts/selfcheck.ts && tsx scripts/selfcheck-metadata.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.57.4",

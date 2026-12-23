@@ -100,7 +100,7 @@ export class WeebCentralScraper implements MangaScraper {
   async scrapeChapters(
     mangaTitle: string,
     malId?: number,
-    _titleSynonyms?: string[],
+    titleSynonyms?: string[],
     titleEnglish?: string,
   ): Promise<ScrapedChapter[]> {
     try {
@@ -174,7 +174,10 @@ export class WeebCentralScraper implements MangaScraper {
       if (results.length === 0) return [];
 
       // Step 2: Find best match using full original title (not the truncated query)
-      const bestMatch = this.findBestMatch(searchTitle, results);
+      const bestMatch = this.findBestMatch(searchTitle, results, [
+        mangaTitle,
+        ...(titleSynonyms ?? []),
+      ]);
 
       if (!bestMatch) {
         console.log(`[Weeb Central] No suitable match found`);
@@ -285,15 +288,30 @@ export class WeebCentralScraper implements MangaScraper {
 
   /**
    * Find best match using title similarity
+   *
+   * 🔴 Un titre d'un seul mot ne passe pas par la similarité : elle accepte tout titre qui
+   * le contient, et « X » (CLAMP) recevait les 420 chapitres de Hunter x Hunter, « Bless »
+   * ceux de KonoSuba. Il faut le titre exact, ou ce titre suivi d'un sous-titre. À défaut,
+   * les autres titres connus de la série sont essayés (« Reborn! » → « Katekyo Hitman
+   * Reborn! »).
    */
   private findBestMatch(
     searchQuery: string,
     results: Array<{ id: string; title: string }>,
+    otherTitles: string[] = [],
   ): { id: string; title: string } | null {
-    if (results.length === 0) return null;
-
     const normalizedQuery = this.normalizeTitle(searchQuery);
     const queryWords = normalizedQuery.split(/\s+/).filter((w) => w.length > 0);
+
+    if (queryWords.length <= 1) {
+      const match =
+        queryWords.length === 1 &&
+        (results.find((r) => this.normalizeTitle(r.title) === normalizedQuery) ??
+          results.find((r) => this.normalizeTitle(this.mainTitle(r.title)) === normalizedQuery));
+      if (match) return match;
+      const [next, ...rest] = otherTitles;
+      return next === undefined ? null : this.findBestMatch(next, results, rest);
+    }
 
     let bestMatch: { id: string; title: string } | null = null;
     let highestScore = 0;
@@ -310,8 +328,12 @@ export class WeebCentralScraper implements MangaScraper {
       }
     }
 
-    const threshold = queryWords.length === 1 ? 0.5 : 0.6;
-    return highestScore >= threshold ? bestMatch : null;
+    return highestScore >= 0.6 ? bestMatch : null;
+  }
+
+  /** « Genshiken - The Society… », « Sunny (MATSUMOTO Taiyou) » → ce qui précède. */
+  private mainTitle(title: string): string {
+    return title.split(/\s+[-–—(]|[:,]\s/)[0];
   }
 
   private extractChapterNumber(

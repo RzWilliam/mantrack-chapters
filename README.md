@@ -9,9 +9,11 @@ This repo is two things at once:
 - **a package** (`@mantrack/chapters`) consumed by the ManTrack app (private repo);
 - **a standalone scheduled job**, which runs here and writes straight to Supabase.
 
-> ⚠️ **No series metadata lives here.** Titles, synopses, scores and genres come from the
-> Jikan / MyAnimeList API and stay in the app (`localMangaService`). This repo only deals with
-> **chapters**. Two distinct layers — don't conflate them.
+A second scheduled job keeps the **series metadata** (titles, status, score, genres…) up to date.
+
+> ⚠️ **Two distinct layers, don't conflate them.** Chapters come from the scrapers
+> (`src/scrapers`); metadata comes from MyAnimeList through the Tenrai API (`src/metadata`). The
+> package only exports the chapters layer.
 
 ## Why this repo is separate (and public)
 
@@ -40,6 +42,7 @@ src/
 │   ├── scraperStats.ts       per-provider timings, collected by the cron only
 │   ├── semaphore.ts          per-source concurrency limit
 │   ├── refreshTiers.ts       adaptive cadence — how often a series is re-scraped
+│   ├── endedSeries.ts        ended series still missing their last chapters
 │   ├── chapterDelta.ts       which chapters actually need writing
 │   └── runSummary.ts         the run report written to $GITHUB_STEP_SUMMARY
 ├── scrapers/
@@ -52,8 +55,14 @@ src/
 │   ├── weebCentralScraper.ts
 │   ├── mangaKatanaScraper.ts
 │   └── wpComicScraper.ts     generic WordPress scraper — one entry per site, no new code
+├── metadata/
+│   ├── source.ts             the only file that knows the provider (Tenrai)
+│   ├── mapping.ts            series sheet → `mangas` columns, pure functions
+│   ├── store.ts              the queue and the writes
+│   └── run.ts                one run: stop conditions, report
 └── cron/
-    └── update-chapters.ts    the scheduled job (workflow entry point)
+    ├── update-chapters.ts    the chapters job (workflow entry point)
+    └── refresh-metadata.ts   the metadata job (workflow entry point)
 ```
 
 > Code comments are in **French**, matching the rest of the ManTrack codebase. Everything
@@ -64,6 +73,7 @@ src/
 ```bash
 npm install
 npm run cron:update-chapters   # runs the real job — writes to the database
+npm run cron:refresh-metadata  # same, for series metadata
 npm run typecheck
 npm run selfcheck              # cron logic, no network, no database
 ```
@@ -114,6 +124,11 @@ and it costs no freshness where freshness matters. Two deliberate guardrails:
   chapter. The two days of slack absorb that;
 - **the tier resets on its own** — `last_chapter_at` is the newest chapter we've *seen*, so a
   new chapter drops the series straight back into `active`.
+
+**Ended series.** A "Finished" or "Discontinued" series is no longer scraped, with one exception: it
+ended less than 180 days ago and no source has reached MyAnimeList's chapter count. It is then scraped
+at the slowest tier (`src/lib/endedSeries.ts`). The 180 days guarantee an exit when a source numbers
+its chapters differently.
 
 This needs one RPC in Supabase, `get_chapters_manga_activity()`, returning
 `(manga_id bigint, last_chapter_at timestamptz)` — the newest `chapters.created_at` per series,
@@ -288,6 +303,32 @@ trade.
 ⚠️ A series is a **success** only if at least one source answered *without throwing*. "Found in no
 provider" stays a success — the series is legitimately absent, and failing it would re-scrape it
 forever. "Every source threw" is a failure: no timestamp advanced, retried next run.
+
+## Series metadata
+
+[`refresh-metadata.yml`](.github/workflows/refresh-metadata.yml) updates the `mangas` table and its
+genre and theme links from [Tenrai](https://tenrai.org), which serves MyAnimeList's catalogue in
+Jikan's format (Jikan shut down on 2026-10-01). No key needed.
+
+**When.** It starts after each chapters run. No `schedule`: over 100 "hourly" triggers measured here,
+GitHub started one every 8 hours or so. A run handles up to 1200 series, one request at a time, half a
+second apart: 11 minutes measured. Nothing starts after 25 minutes.
+
+**Order.** Series without genres, then series with chapters, then the oldest. A series is due again
+after 7 days if it has chapters and is still running, after 30 days otherwise.
+
+**What it never does.**
+
+- An empty, null or zero value never replaces a stored one. An answer with no genres removes no link.
+- An incomplete answer is refused whole, and that series is retried on the next run.
+- A series unknown to the source keeps its data and is checked again when next due.
+- Adult genres are never added: the app has no such filter. The report lists the series instead.
+
+**When it fails.** The job goes red after 10 failures or 10 unknown series in a row, as soon as the API
+refuses us (403, or 429 twice), or when at least 10 series and 20% of the batch failed.
+
+A series that becomes "Finished" or "Discontinued" stays in the chapters cron for a while if chapters are
+missing: see *Refresh cadence*.
 
 ## MangaKatana — its search is rate limited
 
