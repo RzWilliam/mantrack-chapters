@@ -2,21 +2,24 @@
 /**
  * Update Chapters Cron Script
  *
- * This script is called automatically every 2 hours by GitHub Actions to:
+ * This script runs in GitHub Actions, started every 30 minutes, to:
  * 1. Find ALL mangas that HAVE CHAPTERS in the database
- * 2. Among those, select ALL mangas that have not been updated in the last 2h
- * 3. Update their chapters from all available providers
+ * 2. Among those, select the ones that are due: every 2h, 6h or 24h depending on the date of
+ *    their last chapter (src/lib/refreshTiers.ts), ended series mostly excluded
+ * 3. Update their chapters from all enabled providers
  * 4. Update the last_chapters_update timestamp
+ * 5. Publish the run report, then tell the app which series gained chapters
  *
  * IMPORTANT: Only mangas with existing chapters are updated (not all mangas in DB)
  *
  * Triggers:
- * - GitHub Actions: Every 2 hours (.github/workflows/update-chapters.yml)
+ * - GitHub Actions: cron-job.org every 30 minutes, plus a fallback `schedule`
+ *   (.github/workflows/update-chapters.yml)
  * - Manual: Via npm run cron:update-chapters
  *
  * ⚠️ Ce script vit dans le dépôt PUBLIC `mantrack-chapters`, séparé de
- * l'application (dépôt privé) : le cron consomme ~3 400 min d'Actions par mois,
- * bien au-delà des 2 000 min/mois gratuites d'un dépôt privé. Les minutes ne
+ * l'application (dépôt privé) : le cron consomme environ 3 200 min d'Actions par mois,
+ * au-delà des 2 000 min/mois gratuites d'un dépôt privé. Les minutes ne
  * sont illimitées que sur un dépôt public. Cf. README.md §« Pourquoi ce dépôt ».
  */
 

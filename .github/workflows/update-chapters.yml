@@ -1,11 +1,10 @@
 name: Update Manga Chapters
 
-# Rafraîchit les chapitres de toutes les séries suivies, depuis les 6 scrapers.
+# Rafraîchit les chapitres de toutes les séries suivies, depuis toutes les sources activées.
 #
-# ⚠️ Ce workflow DOIT tourner sur un dépôt PUBLIC : ~11 min par exécution réelle
-# × 12/jour ≈ 3 400 min/mois (+ ~60 déclenchements/jour sans travail à faire, ~30 s
-# chacun), contre 2 000 min/mois gratuites sur un dépôt privé. C'est la raison
-# d'être de ce dépôt, séparé de l'application. Cf. README.md.
+# ⚠️ Ce workflow DOIT tourner sur un dépôt PUBLIC : environ 3 200 min/mois (mesuré sur
+# 100 passages, du 22 au 24 décembre 2026), contre 2 000 min/mois gratuites sur un
+# dépôt privé. C'est la raison d'être de ce dépôt, séparé de l'application. Cf. README.md.
 #
 # ⚠️ GitHub désactive les workflows planifiés après 60 jours SANS ACTIVITÉ sur le
 # dépôt. Si le cron s'arrête sans erreur, vérifier d'abord l'onglet Actions : un
@@ -28,15 +27,15 @@ on:
   # déprioritisé sous charge, des déclenchements sont purement abandonnés.
   #
   # ⚠️ Ni la cadence cron-job.org ni celle-ci ne sont la cadence de
-  # rafraîchissement : le script ne met à jour qu'au-delà de 2 h d'ancienneté
-  # (`UPDATE_INTERVAL_HOURS`), comptées depuis la FIN du run précédent — un
-  # déclenchement en trop ne touche rien et coûte ~30 s.
+  # rafraîchissement : le script ne relit une série qu'au bout de 2 h, 6 h ou 24 h selon
+  # l'âge de son dernier chapitre (src/lib/refreshTiers.ts). Un déclenchement en trop
+  # ne touche rien et coûte moins d'une minute.
   schedule:
     - cron: '7 * * * *'
 
   # Permet aussi de lancer manuellement depuis GitHub — et d'essayer une autre
   # concurrence SANS commit et sans toucher au planifié : sur `schedule` l'input
-  # n'existe pas, la variable vaut "" et `Number("") || 4` retombe sur le défaut.
+  # n'existe pas, la variable vaut "" et le script garde son défaut.
   workflow_dispatch:
     inputs:
       concurrency:
@@ -50,7 +49,7 @@ on:
 
 # Deux runs ne doivent JAMAIS scraper en même temps : sources amont tapées en
 # double et écritures concurrentes sur les mêmes séries. Indispensable dès lors
-# qu'on déclenche toutes les 30 min pour des runs de ~11 min. Un déclenchement
+# qu'on déclenche toutes les 30 min. Un déclenchement
 # arrivant pendant un run est mis en attente ; `cancel-in-progress: false` protège
 # le run en cours plutôt que de l'interrompre en plein scraping.
 concurrency:

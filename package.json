@@ -1,7 +1,7 @@
 {
   "name": "@mantrack/chapters",
   "version": "1.0.0",
-  "description": "Couche « chapitres » de ManTrack : les 6 scrapers, le scraperManager, le ChapterService et le cron GitHub Actions qui rafraîchit les chapitres toutes les 2 h.",
+  "description": "Couche « chapitres » de ManTrack : les scrapers, le scraperManager, le ChapterService et les crons GitHub Actions qui tiennent à jour chapitres et métadonnées.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/RzWilliam/mantrack-chapters.git"
