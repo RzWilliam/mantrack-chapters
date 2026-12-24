@@ -1,8 +1,8 @@
 # mantrack-chapters
 
-The **chapters layer** of [ManTrack](https://mantrack.vercel.app): the 6 scan-site scrapers,
+The **chapters layer** of [Mantrack](https://www.mantrack.app): the scrapers for 7 scan sites,
 their orchestrator, the service that writes chapters to the database, and the **GitHub Actions
-cron** that refreshes all of it every 2 hours.
+cron** that refreshes each series every 2, 6 or 24 hours.
 
 This repo is two things at once:
 
@@ -17,9 +17,10 @@ A second scheduled job keeps the **series metadata** (titles, status, score, gen
 
 ## Why this repo is separate (and public)
 
-The cron burns **~11 min per run × 12 runs/day ≈ 3,400 Actions minutes per month**. A **private**
-repo only gets 2,000 free minutes/month, and going over **blocks every workflow in the repo**.
-Minutes are unlimited on **public** repos only.
+The chapters cron alone burns about **3,200 Actions minutes per month** (100 runs measured from
+2026-12-22 to 2026-12-24: 202 minutes over 46 hours). A **private** repo only gets 2,000 free
+minutes/month, and going over **blocks every workflow in the repo**. Minutes are unlimited on
+**public** repos only.
 
 Hence the split: the application (UI, admin back-office, business logic) stays **private**, and
 only this scraping layer — which holds nothing confidential — lives here, in the open, where the
@@ -45,6 +46,8 @@ src/
 │   ├── endedSeries.ts        ended series still missing their last chapters
 │   ├── chapterDelta.ts       which chapters actually need writing
 │   ├── seriesIdentity.ts     same title, other series: author and original title
+│   ├── staleChapters.ts      numbers a source has corrected, removed on proof only
+│   ├── appWebhook.ts         tells the app which series gained chapters
 │   └── runSummary.ts         the run report written to $GITHUB_STEP_SUMMARY
 ├── scrapers/
 │   ├── types.ts              the `MangaScraper` interface — a provider's contract
@@ -87,19 +90,22 @@ runs on every push alongside the typecheck.
 
 ## Schedule — why it fires every 30 minutes
 
-The workflow triggers `*/30 * * * *`, but that is **not** the refresh rate. The script only
-touches series older than `UPDATE_INTERVAL_HOURS` (2h), so a surplus trigger finds nothing and
-exits in ~30s. The frequency exists to work around GitHub, not to scrape more.
+A cron-job.org job starts the workflow (`workflow_dispatch`) every 30 minutes. The workflow's own
+`schedule` (`7 * * * *`) is only a fallback, and GitHub really fires it every 5 to 8 hours.
+
+30 minutes is **not** the refresh rate. The script only touches series that are due (2h at the
+earliest, see below), so a surplus trigger finds little or nothing and exits in under a minute. The
+frequency keeps each series close to its interval, it does not scrape more.
 
 Measured on 2026-08-30, over the first 8 runs with `0 */2 * * *`: **not one run started on the
 hour** (:28, :17, :50, :05, :39, :37) and the real gaps ranged from **1.98h to 6.57h**. The
 `schedule` event is best-effort — deprioritised under load, and triggers are silently dropped,
-especially at `:00`, the busiest minute of all. Firing often is the only reliable way to land
-close to the intended 2h.
+especially at `:00`, the busiest minute of all. Hence the outside trigger.
 
 It also fixes a subtler problem: the 2h window is measured from the **end** of the previous
-update. A run lasting ~11 minutes meant a perfectly punctual 2-hourly trigger found the tail of
-the catalogue at 1h49 and did nothing.
+update. With runs of ~11 minutes at the time, a perfectly punctual 2-hourly trigger found the tail
+of the catalogue at 1h49 and did nothing. Runs are shorter now: 0.9 min median, 9.8 min at most over
+the same 100 runs.
 
 ⚠️ The workflow-level `concurrency` guard is **not optional** with this cadence: two runs must
 never scrape at the same time (upstream sources hit twice, concurrent writes on the same series).
@@ -116,7 +122,7 @@ interval (`CRON_TIERS`, `ageInDays:intervalInHours`, catch-all `*` required last
 | dormant | older | 24h |
 
 The catalogue is overwhelmingly dormant, so this is the biggest lever on a run's duration —
-and it costs no freshness where freshness matters. Two deliberate guardrails:
+and it costs no freshness where freshness matters. Three deliberate choices:
 
 - **the slowest tier is capped at 24h**, not a week. A dormant series that resumes must be
   picked up the same day;
@@ -256,7 +262,7 @@ failures propagate. A breakage no longer hides behind an empty result.
 > whole catalogue, gives it away. A column jumping for one source is the signal to go and look.
 
 This exists because two rounds of optimisation (2026-08-30) failed to move a run's duration
-(632s → 639s) — nobody knew where the 11 minutes went.
+(632s → 639s) — nobody knew where the 11 minutes of that time went.
 
 ## Telling the app a run produced something
 
@@ -524,6 +530,6 @@ which a CommonJS build would turn into a `require()` and break at runtime.
 import { chapterService, scraperManager, type ChapterWithProvider } from "@mantrack/chapters";
 ```
 
-> ⚠️ The app must depend on this repo via an explicit **`git+https://`** URL, not the `github:`
-> shorthand: with an SSH key present, npm resolves the shorthand to `git+ssh://` and writes that
-> into the lockfile — and Vercel has no GitHub SSH key.
+> The app declares this repo with a **`git+https://`** URL. npm still writes `git+ssh://` into the
+> app's lockfile. That is expected and needs no fix: this repo is public, so npm falls back to HTTPS
+> and the install works without an SSH key.
