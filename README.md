@@ -44,6 +44,7 @@ src/
 │   ├── refreshTiers.ts       adaptive cadence — how often a series is re-scraped
 │   ├── endedSeries.ts        ended series still missing their last chapters
 │   ├── chapterDelta.ts       which chapters actually need writing
+│   ├── seriesIdentity.ts     same title, other series: author and original title
 │   └── runSummary.ts         the run report written to $GITHUB_STEP_SUMMARY
 ├── scrapers/
 │   ├── types.ts              the `MangaScraper` interface — a provider's contract
@@ -221,7 +222,7 @@ When the last number goes down, `series_notify_state` is lowered to the last rea
 chapters found during the same pass so that they still notify. Reading progress is never touched.
 
 The report lists what was removed under **Numbers removed**, and what looks wrong but lacks proof under
-**Numbers to check**. MangaKatana and Rokari Comics can only appear in the second list. Only the cron
+**Numbers to check**. MangaKatana and Rokari Comics links carry the number, so they normally appear in the second list only. Only the cron
 removes anything: in the app, the feature is off.
 
 If anything looks off, `CHAPTER_DELTA_UPSERT=0` restores the previous behaviour without a
@@ -374,6 +375,17 @@ around the 90th request, then resume every ~121s. Four rules now:
   stops insisting.
 
 If pages come back blank again, slow down; don't try to get around it.
+
+**Same title, other series.** A title is not enough: "Bastard" used to pick up "Bastard!!", another
+author's series. A page is now dropped when **both** its authors and its original title differ from
+MyAnimeList's (`isOtherSeries`); one difference alone proves nothing, and missing data keeps the page.
+The check also applies to a page already followed, whose address comes from a stored chapter. On
+2026-12-24 it dropped 69 of the 1576 pages followed. It can't tell a spin-off by the same author.
+Once a page is dropped, its replacement must carry the exact title, not just a similar one.
+
+**Chapter numbers.** The number written after "Chapter" wins, then the one in the link. No other number
+in the label counts: "Vol.23 Bonus Story" (`/c189.6`) used to be read as 23 and to replace the real
+chapter 23, and "Halloween 2018 Extra" as 2018, which silenced the series.
 
 ## Adding a WordPress site — config only, no new file
 

@@ -1,5 +1,6 @@
 import { ScrapedChapter } from "../types";
 import { scraperSignal } from "../lib/http";
+import { isOtherSeries, isSameTitle, type PageIdentity, type SeriesIdentity } from "../lib/seriesIdentity";
 import * as cheerio from "cheerio";
 
 /**
@@ -49,6 +50,9 @@ const SEARCH_INTERVAL_MS = intervalFromEnv("MANGAKATANA_SEARCH_INTERVAL_MS", 4_0
  */
 const REQUEST_INTERVAL_MS = intervalFromEnv("MANGAKATANA_REQUEST_INTERVAL_MS", 1_600);
 
+/** Pages de résultats lues au plus pour une recherche, quand les premières sont d'une autre série. */
+const MAX_CANDIDATES = 3;
+
 /** Une chaîne vide compte comme « non renseigné », 0 désactive l'écart. */
 function intervalFromEnv(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
@@ -77,6 +81,12 @@ export interface MangaKatanaSearchResult {
 interface MangaKatanaSearch {
   results: MangaKatanaSearchResult[];
   blank: boolean;
+}
+
+/** Ce qu'une recherche a donné : des chapitres, ou des pages écartées car d'une autre série. */
+interface MangaKatanaPick {
+  chapters: ScrapedChapter[] | null;
+  rejected: boolean;
 }
 
 export class MangaKatanaScraper {
@@ -125,46 +135,46 @@ export class MangaKatanaScraper {
    * @param titleSynonyms - Optional array of alternative titles
    * @param titleEnglish - Optional English title to try as fallback
    * @param knownLink - Lien d'un chapitre déjà en base : sa série est lue sans recherche
+   * @param identity - Auteurs et titre d'origine, pour écarter une homonyme
    */
-  async scrapeChapters(mangaTitle: string, malId?: number, titleSynonyms?: string[], titleEnglish?: string, knownLink?: string): Promise<ScrapedChapter[]> {
+  async scrapeChapters(mangaTitle: string, malId?: number, titleSynonyms?: string[], titleEnglish?: string, knownLink?: string, identity?: SeriesIdentity): Promise<ScrapedChapter[]> {
     try {
       console.log(`Scraping MangaKatana for: ${mangaTitle}${malId ? ` (MAL ID: ${malId})` : ''}`);
 
+      const allTitles = [mangaTitle];
+      if (titleEnglish) allTitles.push(titleEnglish);
+      if (titleSynonyms) allTitles.push(...titleSynonyms);
+
       const knownUrl = this.seriesUrlFrom(knownLink);
+      let rejected = false;
       if (knownUrl) {
-        const chapters = await this.getChapters(knownUrl, { missingIsEmpty: true });
+        // 🔴 Une page déjà suivie n'est pas forcément la bonne : son adresse vient d'un
+        // chapitre en base, et une erreur passée se reconduirait à chaque passage.
+        const html = await this.fetchPage(knownUrl, { missingIsEmpty: true });
+        rejected = this.isWrongPage(html, knownUrl, allTitles, identity);
+        const chapters = rejected ? [] : this.parseChapters(html);
         if (chapters.length > 0) return chapters;
-        console.log(`Known page has no chapters anymore, searching again: ${knownUrl}`);
+        console.log(`Known page is not usable, searching again: ${knownUrl}`);
       }
 
-      // Prepare all title variants for verification
-      const allTitleVariants = [mangaTitle];
-      if (titleEnglish) allTitleVariants.push(titleEnglish);
-      if (titleSynonyms) allTitleVariants.push(...titleSynonyms);
+      let search = await this.searchManga(mangaTitle, allTitles, identity);
+      let pick = await this.pickSeries(search.results, allTitles, identity, knownUrl, rejected);
 
-      // Step 1: Search for the manga with main title
-      let search = await this.searchManga(mangaTitle, allTitleVariants);
-
-      // Step 2: repli sur un autre titre — titre anglais s'il en existe un distinct,
-      // sinon premier synonyme. Le repli lui-même est INCHANGÉ (c'est lui qui trouve
-      // les séries indexées sous leur titre anglais) ; seul son coût change : le délai
-      // n'est plus payé que sur une réponse blanche (cf. `BLANK_RETRY_DELAY_MS`).
-      if (search.results.length === 0) {
-        const fallbackTitle = (() => {
-          if (titleEnglish && titleEnglish !== mangaTitle) return titleEnglish;
-          const firstSynonym = titleSynonyms?.[0];
-          if (firstSynonym && firstSynonym !== mangaTitle) return firstSynonym;
-          return null;
-        })();
+      // Repli sur un autre titre — titre anglais s'il en existe un distinct, sinon premier
+      // synonyme : c'est lui qui trouve les séries indexées sous leur titre anglais. Le
+      // délai n'est payé que sur une réponse blanche (cf. `BLANK_RETRY_DELAY_MS`).
+      if (!pick.chapters && (search.results.length === 0 || pick.rejected)) {
+        const fallbackTitle = [titleEnglish, titleSynonyms?.[0]].find(
+          (title) => title && title !== mangaTitle
+        );
 
         if (fallbackTitle) {
-          console.log(`No results with main title, trying: ${fallbackTitle}`);
+          console.log(`No usable result with main title, trying: ${fallbackTitle}`);
           if (search.blank) await this.sleep(BLANK_RETRY_DELAY_MS);
-          search = await this.searchManga(fallbackTitle, allTitleVariants);
+          search = await this.searchManga(fallbackTitle, allTitles, identity);
+          pick = await this.pickSeries(search.results, allTitles, identity, knownUrl, pick.rejected);
         }
       }
-
-      const searchResults = search.results;
 
       // Encore vide après le repli : on ne sait PAS si la série existe. Le taire la
       // ferait passer pour absente, ce qui a caché cette panne pendant des mois.
@@ -172,38 +182,11 @@ export class MangaKatanaScraper {
         throw new Error("Search returned a blank page (rate limited)");
       }
 
-      if (searchResults.length === 0) {
-        console.log(`No manga found for "${mangaTitle}" on MangaKatana`);
+      if (!pick.chapters) {
+        console.log(`No suitable match found for "${mangaTitle}" on MangaKatana`);
         return [];
       }
-
-      // Step 3: Check if we have a verified direct match (from redirect)
-      const verifiedMatch = searchResults.find(r => r.verifiedMatch);
-      if (verifiedMatch) {
-        console.log(`Using verified direct match: ${verifiedMatch.title} - ${verifiedMatch.url}`);
-        // La page a DÉJÀ été téléchargée pour vérifier ses titres alternatifs : on la
-        // reparse au lieu de refaire le même GET. `html` est absent uniquement quand la
-        // vérification n'a pas pu lire la page (statut non-OK, erreur réseau) — elle
-        // accorde alors le bénéfice du doute, et on retombe sur le fetch.
-        if (verifiedMatch.html) return this.parseChapters(verifiedMatch.html);
-        return await this.getChapters(verifiedMatch.url);
-      }
-
-      // Step 4: Find the best match from search results
-      const allTitles = [mangaTitle];
-      if (titleEnglish) allTitles.push(titleEnglish);
-      if (titleSynonyms) allTitles.push(...titleSynonyms);
-      
-      const bestMatch = this.findBestMatch(allTitles, searchResults);
-      if (!bestMatch) {
-        console.log(`No suitable match found for "${mangaTitle}"`);
-        return [];
-      }
-
-      console.log(`Best match: ${bestMatch.title} - ${bestMatch.url}`);
-
-      // Step 5: Get chapters from the manga page
-      return await this.getChapters(bestMatch.url);
+      return pick.chapters;
     } catch (error) {
       console.error("Error scraping MangaKatana:", error);
       throw error;
@@ -211,9 +194,70 @@ export class MangaKatanaScraper {
   }
 
   /**
+   * Lit la page du meilleur résultat, ou du suivant quand c'est celle d'une autre série.
+   * Sans page écartée, le choix est celui de `findBestMatch`, et rien de plus n'est lu.
+   *
+   * 🔴 Après une page écartée, la ressemblance ne suffit plus : il faut un titre identique.
+   * Sinon « Orange » passait d'une homonyme à une autre série du même auteur.
+   *
+   * @param wrongUrl - page déjà lue pour cette série, et déjà écartée ou vide
+   * @param rejected - une page a déjà été écartée pour cette série
+   */
+  private async pickSeries(
+    results: MangaKatanaSearchResult[],
+    titles: string[],
+    identity: SeriesIdentity | undefined,
+    wrongUrl: string | null,
+    rejected: boolean
+  ): Promise<MangaKatanaPick> {
+    let remaining = results;
+
+    for (let read = 0; read < MAX_CANDIDATES; read++) {
+      const best = remaining.find((r) => r.verifiedMatch) ?? this.findBestMatch(titles, remaining);
+      if (!best) break;
+      remaining = remaining.filter((r) => r !== best);
+
+      if (best.url === wrongUrl) {
+        rejected = true;
+        continue;
+      }
+      // La page d'un match direct a DÉJÀ été téléchargée pour vérifier ses titres.
+      const html = best.html || (await this.fetchPage(best.url));
+      if (this.isWrongPage(html, best.url, titles, identity)) {
+        rejected = true;
+        continue;
+      }
+      if (rejected && !this.carriesTitle(html, [...titles, identity?.nativeTitle ?? ""])) continue;
+      console.log(`Best match: ${best.title} - ${best.url}`);
+      return { chapters: this.parseChapters(html), rejected };
+    }
+    return { chapters: null, rejected };
+  }
+
+  /** Titres et auteurs affichés par la page d'une série. */
+  private parseIdentity(html: string): PageIdentity {
+    const $ = cheerio.load(html);
+    const title = $(".info .heading").first().text().trim() || $("h1").first().text().trim();
+    return {
+      titles: [title, ...$(".alt_name").text().split(/[;/]/)].map((t) => t.trim()).filter(Boolean),
+      authors: $(".authors .author").map((_, el) => $(el).text().trim()).get(),
+    };
+  }
+
+  private carriesTitle(html: string, titles: string[]): boolean {
+    return this.parseIdentity(html).titles.some((shown) => titles.some((title) => isSameTitle(shown, title)));
+  }
+
+  private isWrongPage(html: string, url: string, titles: string[], identity?: SeriesIdentity): boolean {
+    if (!isOtherSeries(this.parseIdentity(html), identity, titles)) return false;
+    console.log(`Page of another series (author and original title both differ): ${url}`);
+    return true;
+  }
+
+  /**
    * Search for manga on MangaKatana
    */
-  private async searchManga(title: string, allTitleVariants?: string[]): Promise<MangaKatanaSearch> {
+  private async searchManga(title: string, allTitleVariants: string[], identity?: SeriesIdentity): Promise<MangaKatanaSearch> {
     try {
       const searchQuery = title.trim();
       // Format: https://mangakatana.com/?search=Test&search_by=book_name
@@ -249,7 +293,7 @@ export class MangaKatanaScraper {
             : `${this.baseUrl}${redirectUrl.startsWith('/') ? '' : '/'}${redirectUrl}`;
           
           // Verify the match by checking alternative titles on the manga page
-          const verification = await this.verifyMangaMatch(fullRedirectUrl, title, allTitleVariants);
+          const verification = await this.verifyMangaMatch(fullRedirectUrl, allTitleVariants, identity);
 
           if (verification.matched) {
             // Extract title from URL or use search query as fallback
@@ -374,6 +418,8 @@ export class MangaKatanaScraper {
     // Try each search title
     for (const searchQuery of searchTitles) {
       const normalizedQuery = this.normalizeTitle(searchQuery);
+      // Titre sans aucune lettre latine : il « égalerait » tout autre titre dans ce cas.
+      if (!normalizedQuery) continue;
       const queryWords = normalizedQuery.split(/\s+/).filter(w => w.length > 0);
       const isSingleWord = queryWords.length === 1;
       
@@ -437,8 +483,8 @@ export class MangaKatanaScraper {
   /**
    * Verify if a manga page matches the search criteria by checking alternative titles
    * @param mangaUrl - URL of the manga page
-   * @param searchTitle - The title we searched for
    * @param allTitleVariants - All title variants (main, English, synonyms) to check against
+   * @param identity - Auteurs et titre d'origine, pour écarter une homonyme
    *
    * ⚠️ Renvoie AUSSI le HTML de la page téléchargée : l'appelant en extrait directement
    * les chapitres. Auparavant cette méthode jetait la page après lecture et
@@ -449,8 +495,8 @@ export class MangaKatanaScraper {
    */
   private async verifyMangaMatch(
     mangaUrl: string,
-    searchTitle: string,
-    allTitleVariants?: string[]
+    allTitleVariants: string[],
+    identity?: SeriesIdentity
   ): Promise<{ matched: boolean; html: string | null }> {
     try {
       await this.waitForSlot("page");
@@ -474,6 +520,8 @@ export class MangaKatanaScraper {
 
       const html = await response.text();
       const $ = cheerio.load(html);
+
+      if (this.isWrongPage(html, mangaUrl, allTitleVariants, identity)) return { matched: false, html };
 
       // Extract alternative titles from .alt_name
       // Format: "尾守つみきと奇日常。 ; Ogami Tsumiki to Kinichijou. ; Tsumiki Ogami's Not-So-Ordinary Life"
@@ -503,15 +551,19 @@ export class MangaKatanaScraper {
       }
 
       // Use all title variants for comparison (includes main title, English title, and synonyms)
-      const searchTitles = allTitleVariants 
-        ? allTitleVariants.map(t => this.normalizeTitle(t))
-        : [this.normalizeTitle(searchTitle)];
+      const originals = [...allTitleVariants, identity?.nativeTitle ?? ""];
+      if (alternativeTitles.some((alt) => originals.some((title) => isSameTitle(alt, title)))) {
+        return { matched: true, html };
+      }
+      // Sans lettre latine, un titre normalisé est vide et « égalerait » tous les autres.
+      const searchTitles = allTitleVariants.map(t => this.normalizeTitle(t)).filter(Boolean);
 
       console.log(`[DEBUG] Checking against ${searchTitles.length} search title variants`);
 
       // Check if any alternative title matches any search title
       for (const altTitle of alternativeTitles) {
         const normalizedAltTitle = this.normalizeTitle(altTitle);
+        if (!normalizedAltTitle) continue;
         
         for (const searchTitle of searchTitles) {
           // Check for exact match
@@ -537,13 +589,11 @@ export class MangaKatanaScraper {
     }
   }
 
-  /**
-   * Get chapters from manga page
-   */
-  private async getChapters(
+  /** HTML de la page d'une série. Une page vide est un refus du site, donc une erreur. */
+  private async fetchPage(
     mangaUrl: string,
     { missingIsEmpty = false } = {}
-  ): Promise<ScrapedChapter[]> {
+  ): Promise<string> {
     try {
       await this.waitForSlot("page");
       console.log(`Fetching chapters from: ${mangaUrl}`);
@@ -562,7 +612,7 @@ export class MangaKatanaScraper {
 
       // Page connue mais retirée ou renommée : à l'appelant de relancer une recherche.
       if (missingIsEmpty && (response.status === 404 || response.status === 410)) {
-        return [];
+        return "";
       }
 
       if (!response.ok) {
@@ -573,7 +623,7 @@ export class MangaKatanaScraper {
       if (html.trim().length === 0) {
         throw new Error("Manga page is blank (rate limited)");
       }
-      return this.parseChapters(html);
+      return html;
     } catch (error) {
       console.error("Error fetching chapters:", error);
       throw error;
@@ -598,49 +648,38 @@ export class MangaKatanaScraper {
         return [];
       }
 
-      const seenChapters = new Set<string>();
-      const seenChapterNumbers = new Set<number>();
-
-      chapterElements.each((index, element) => {
+      const entries = chapterElements.toArray().flatMap((element) => {
         const $el = $(element);
-        
-        // Find the chapter link
+
         const $link = $el.find('a').first();
-        if ($link.length === 0) return;
-
         const href = $link.attr("href");
-        if (!href) return;
+        if (!href) return [];
 
-        // Build full URL
-        const chapterUrl = href.startsWith("http")
+        const link = href.startsWith("http")
           ? href
           : `${this.baseUrl}${href.startsWith("/") ? "" : "/"}${href}`;
-
-        // Avoid duplicates by URL
-        if (seenChapters.has(chapterUrl)) return;
-
-        // Extract chapter number
-        const chapterNumber = this.extractChapterNumber($el, $link);
-        if (chapterNumber === null) return;
-
-        // Avoid duplicates by chapter number
-        if (seenChapterNumbers.has(chapterNumber)) {
-          console.log(`[DEBUG] Skipping duplicate chapter number: ${chapterNumber}`);
-          return;
-        }
-
-        seenChapters.add(chapterUrl);
-        seenChapterNumbers.add(chapterNumber);
-
-        // Extract release date if available
-        const releaseDate = this.extractReleaseDate($el);
-
-        chapters.push({
-          chapter_number: chapterNumber,
-          link: chapterUrl,
-          release_date: releaseDate,
-        });
+        const number = this.extractChapterNumber($link.text().trim() || $el.text().trim(), link);
+        return number ? [{ $el, link, ...number }] : [];
       });
+
+      // Un numéro, un chapitre. Celui que le site numérote lui-même passe avant un bonus au
+      // numéro déduit ; entre bonus, le plus ancien (`/c85.1` avant `/c85.10`, même nombre).
+      const ordered = [
+        ...entries.filter((entry) => entry.explicit),
+        ...entries.filter((entry) => !entry.explicit).reverse(),
+      ];
+      const seenLinks = new Set<string>();
+      const seenNumbers = new Set<number>();
+      for (const { $el, link, value } of ordered) {
+        if (seenLinks.has(link) || seenNumbers.has(value)) continue;
+        seenLinks.add(link);
+        seenNumbers.add(value);
+        chapters.push({
+          chapter_number: value,
+          link,
+          release_date: this.extractReleaseDate($el),
+        });
+      }
 
       // Sort by chapter number (descending)
       chapters.sort((a, b) => b.chapter_number - a.chapter_number);
@@ -654,46 +693,27 @@ export class MangaKatanaScraper {
   }
 
   /**
-   * Extract chapter number from element
+   * Numéro du chapitre : celui écrit après « Chapter » (`explicit`), sinon celui du lien
+   * (`/c189.6`).
+   *
+   * 🔴 Aucun autre nombre du libellé ne compte. « Vol.23 Bonus Story » était lu 23, et
+   * prenait la place du vrai chapitre 23 ; « Halloween 2018 Extra » était lu 2018 et
+   * coupait les alertes de la série. À l'inverse le libellé prime quand il est explicite :
+   * « Chapter 315.01 » a pour lien `/c315.1`.
+   *
+   * `/v3c0` : la source range par tome et recommence à chaque tome. Sans « Chapter », le
+   * tome est alors le seul repère.
    */
-  private extractChapterNumber($el: cheerio.Cheerio, $link: cheerio.Cheerio): number | null {
-    // Try from link text
-    let text = $link.text().trim();
-    
-    // If empty, try from parent element
-    if (!text) {
-      text = $el.text().trim();
-    }
+  private extractChapterNumber(
+    label: string,
+    link: string
+  ): { value: number; explicit: boolean } | null {
+    const written = label.match(/\bch(?:ap\w*)?\.?\s*(\d+(?:\.\d+)?)/i)?.[1];
+    if (written) return { value: parseFloat(written), explicit: true };
 
-    // Patterns to extract chapter number
-    const patterns = [
-      /chapter\s*(\d+(?:\.\d+)?)/i,
-      /ch\.?\s*(\d+(?:\.\d+)?)/i,
-      /ep\.?\s*(\d+(?:\.\d+)?)/i,
-      /c(\d+(?:\.\d+)?)/i,
-      /\b(\d+(?:\.\d+)?)\b/,
-    ];
-
-    for (const pattern of patterns) {
-      const match = text.match(pattern);
-      if (match) {
-        const number = parseFloat(match[1]);
-        if (!isNaN(number)) {
-          return number;
-        }
-      }
-    }
-
-    // Try to extract from URL (e.g., /manga/title.12345/c62)
-    const urlMatch = $link.attr("href")?.match(/[/c](\d+(?:\.\d+)?)$/i);
-    if (urlMatch) {
-      const number = parseFloat(urlMatch[1]);
-      if (!isNaN(number)) {
-        return number;
-      }
-    }
-
-    return null;
+    const deduced =
+      link.match(/\/c(\d+(?:\.\d+)?)(?:-[^/]*)?$/i)?.[1] ?? link.match(/\/v(\d+)c[^/]*$/i)?.[1];
+    return deduced ? { value: parseFloat(deduced), explicit: false } : null;
   }
 
   /**

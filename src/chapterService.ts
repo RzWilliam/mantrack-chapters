@@ -13,6 +13,7 @@ import {
   STALE_CONFIRM_MS,
   type RetirementReport,
 } from "./lib/staleChapters";
+import type { SeriesIdentity } from "./lib/seriesIdentity";
 
 /**
  * Nombre de chapitres les plus récents systématiquement réécrits, même déjà en base
@@ -720,6 +721,32 @@ export class ChapterService {
   }
 
   /**
+   * Auteurs et titre d'origine d'une série, pour départager les homonymes.
+   *
+   * Lus ici et non reçus de l'appelant : l'application et le cron en profitent sans rien
+   * changer à leurs appels. Une lecture en échec n'est pas bloquante : les titres suffisent
+   * dans l'immense majorité des cas.
+   */
+  private async fetchIdentity(malId: number): Promise<SeriesIdentity | undefined> {
+    const { data, error } = await supabase
+      .from("mangas")
+      .select("title_japanese, authors")
+      .eq("mal_id", malId)
+      .maybeSingle();
+
+    if (error) {
+      console.warn("Could not read authors, matching on titles only:", error.message);
+      return undefined;
+    }
+
+    const row = data as { title_japanese: string | null; authors: { name?: string }[] | null } | null;
+    return {
+      nativeTitle: row?.title_japanese,
+      authors: (row?.authors ?? []).flatMap((author) => author.name ?? []),
+    };
+  }
+
+  /**
    * Get AsuraComic provider
    */
   async getAsuraComicProvider(): Promise<Provider | null> {
@@ -1052,7 +1079,10 @@ export class ChapterService {
       );
 
       // Utiliser le scraper manager pour essayer TOUS les providers
-      const knownLinks = await this.fetchKnownLinks(mangaId);
+      const [knownLinks, identity] = await Promise.all([
+        this.fetchKnownLinks(mangaId),
+        this.fetchIdentity(mangaId),
+      ]);
       const { results, errors, attempted, skipped, busyMs, waitedMs } =
         await scraperManager.scrapeWithAllProviders(
           mangaTitle,
@@ -1060,7 +1090,8 @@ export class ChapterService {
           malId,
           titleSynonyms,
           titleEnglish,
-          knownLinks
+          knownLinks,
+          identity
         );
 
       // 🔴 « Aucun chapitre » ne vaut PAS « échec » : une série peut être légitimement
