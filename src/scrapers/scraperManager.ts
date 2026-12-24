@@ -10,6 +10,7 @@ import { rokariComicsScraper } from './wpComicScraper';
 import { supabase } from "../lib/supabase";
 import { scraperStats } from "../lib/scraperStats";
 import { Semaphore } from "../lib/semaphore";
+import type { SeriesIdentity } from "../lib/seriesIdentity";
 
 /** Une source qui a levé une exception pendant le scrape d'une série. */
 export interface ProviderError {
@@ -352,7 +353,8 @@ export class ScraperManager {
     malId?: number,
     titleSynonyms?: string[],
     titleEnglish?: string,
-    knownLink?: string
+    knownLink?: string,
+    identity?: SeriesIdentity
   ): Promise<ScrapedChapter[]> {
     await this.ensureInitialized();
     
@@ -368,7 +370,7 @@ export class ScraperManager {
     }
 
     console.log(`Using ${config.name} scraper for: ${mangaTitle}${malId ? ` (MAL ID: ${malId})` : ''}`);
-    return await scraper.scrapeChapters(mangaTitle, malId, titleSynonyms, titleEnglish, knownLink);
+    return await scraper.scrapeChapters(mangaTitle, malId, titleSynonyms, titleEnglish, knownLink, identity);
   }
 
   /**
@@ -530,6 +532,7 @@ export class ScraperManager {
    * @param titleSynonyms - Optional array of alternative titles to try
    * @param titleEnglish - Optional English title (for providers that prefer it)
    * @param knownLinks - Par source, un lien de chapitre déjà en base pour cette série
+   * @param identity - Auteurs et titre d'origine, pour ne pas prendre une série homonyme
    *
    * ⚠️ Le retour distingue trois choses que l'ancienne version confondait : ce qui a
    * été trouvé (`results`), ce qui a ÉCHOUÉ (`errors`), et ce qui n'a même pas été
@@ -543,7 +546,8 @@ export class ScraperManager {
     malId?: number,
     titleSynonyms?: string[],
     titleEnglish?: string,
-    knownLinks?: ReadonlyMap<string, string>
+    knownLinks?: ReadonlyMap<string, string>,
+    identity?: SeriesIdentity
   ): Promise<AllProvidersOutcome> {
     const enabledScrapers = await this.getEnabledScrapers();
 
@@ -607,7 +611,7 @@ export class ScraperManager {
         // plus lent, puisqu'ils tournent tous en parallèle ci-dessous.
         const startedAt = Date.now();
         try {
-          const chapters = await this.scrapeWithProvider(config.name, titleToUse, malId, titleSynonyms, titleEnglish, knownLinks?.get(config.name));
+          const chapters = await this.scrapeWithProvider(config.name, titleToUse, malId, titleSynonyms, titleEnglish, knownLinks?.get(config.name), identity);
           timings[index] = { busyMs: Date.now() - startedAt, waitedMs };
           scraperStats.record({
             provider: config.name,

@@ -1,4 +1,5 @@
 import { ScrapedChapter } from "../types";
+import type { SeriesIdentity } from "../lib/seriesIdentity";
 
 /**
  * Interface générale pour tous les scrapers de manga
@@ -12,6 +13,7 @@ export interface MangaScraper {
    * @param titleEnglish - Optional English title (used by some providers like Weeb Central)
    * @param knownLink - Lien d'un chapitre déjà en base pour cette série chez cette source.
    *   Permet d'aller droit à la page de la série, sans repasser par la recherche.
+   * @param identity - Auteurs et titre d'origine, pour ne pas prendre une série homonyme.
    * @returns Promise<ScrapedChapter[]> - Array of scraped chapters
    *
    * 🔴 **Contrat d'erreur (2026-08-31) — un tableau vide signifie « rien trouvé »,
@@ -41,7 +43,7 @@ export interface MangaScraper {
    * n'est justifiée que si le CONTENEUR lui-même a disparu — à traiter scraper par
    * scraper, ce n'est pas fait.
    */
-  scrapeChapters(mangaTitle: string, malId?: number, titleSynonyms?: string[], titleEnglish?: string, knownLink?: string): Promise<ScrapedChapter[]>;
+  scrapeChapters(mangaTitle: string, malId?: number, titleSynonyms?: string[], titleEnglish?: string, knownLink?: string, identity?: SeriesIdentity): Promise<ScrapedChapter[]>;
 }
 
 /**

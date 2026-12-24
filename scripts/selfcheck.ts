@@ -952,6 +952,101 @@ async function main(): Promise<void> {
     }
   }
 
+  // Cas réels relevés le 2026-12-24 sur les 1576 pages suivies.
+  console.log("\n— MangaKatana : le numéro d'un bonus vient de son lien, jamais d'un autre nombre");
+  {
+    const { MangaKatanaScraper } = await import("../src/scrapers/mangaKatanaScraper");
+    const parse = (list: Array<[path: string, label: string]>) => {
+      const rows = list.map(([path, label]) => `<div class="chapter"><a href="/manga/x.1/${path}">${label}</a></div>`);
+      const chapters = (
+        new MangaKatanaScraper() as unknown as { parseChapters(html: string): ScrapedChapter[] }
+      ).parseChapters(`<div class="chapters">${rows.join("")}</div>`);
+      return Object.fromEntries(chapters.map((c) => [c.chapter_number, c.link.split("/").pop()]));
+    };
+
+    let read = parse([["c189.6", "Vol.23 Bonus Story 2"], ["c189", "Chapter 189"], ["c23", "Chapter 23: Title"]]);
+    check("🔴 bonus de tome : il prend le numéro du lien et rend sa place au vrai chapitre 23",
+      read[23] === "c23" && read[189.6] === "c189.6", read);
+    read = parse([["c23.6", "Halloween 2018 Extra"], ["c96.5", "Chapter: Valentine's Short (2019)"]]);
+    check("🔴 une année n'est pas un numéro (Sasaki and Miyano, Takagi-san)",
+      read[23.6] === "c23.6" && read[96.5] === "c96.5" && Object.keys(read).length === 2, read);
+    read = parse([["c315.1", "Chapter 315.01: Turn Back The Pendulum"], ["c0.5", "vol.1 Chapter 0: Start"]]);
+    check("numéro écrit après « Chapter » : il prime sur le lien (Bleach)", read[315.01] === "c315.1" && read[0] === "c0.5", read);
+    read = parse([["c23", "Chapitre 23: Titre"], ["c44-v2", "Chapter 44"], ["c12", "Round 12"], ["c0", "Oneshot"]]);
+    check("autres libellés du site : inchangés", read[23] === "c23" && read[44] === "c44-v2" && read[12] === "c12" && read[0] === "c0", read);
+    read = parse([["v2c0", "Vol.2"], ["v1c0", "Vol.1"], ["v10c5", "Vol.10 Chapter 5"]]);
+    check("série rangée par tome : le tome reste le repère (Devilman)", read[1] === "v1c0" && read[2] === "v2c0" && read[5] === "v10c5", read);
+    read = parse([["c23", "Vol.4 Extra"], ["c23-v2", "Chapter 23"]]);
+    check("même numéro : le chapitre numéroté par le site passe avant un bonus", read[23] === "c23-v2", read);
+    read = parse([["c85.10", "Vol.18 Special 4"], ["c85.1", "Vol.18 Special"]]);
+    check("bonus c85.10 et c85.1, même nombre : le premier paru reste", read[85.1] === "c85.1", read);
+  }
+
+  console.log("\n— MangaKatana : une homonyme n'est pas la série");
+  {
+    const { isOtherSeries } = await import("../src/lib/seriesIdentity");
+    const { MangaKatanaScraper } = await import("../src/scrapers/mangaKatanaScraper");
+    const carnby = { nativeTitle: "후레자식", authors: ["Kim, Carnby", "Hwang, Youngchan"] };
+    const other = (titles: string[], authors: string[], nativeTitle: string | null, expected: string[], ours: string[] = []) =>
+      isOtherSeries({ titles, authors }, { nativeTitle, authors: expected }, ours);
+
+    check("🔴 Bastard (Carnby Kim) n'est pas Bastard!! (Hagiwara)",
+      isOtherSeries({ titles: ["Bastard!!", "BASTARD!! -暗黒の破壊神-"], authors: ["Hagiwara Kazushi"] }, carnby, ["Bastard"]));
+    check("même auteur, titre d'origine absent de la page : gardée", !other(["Planetes"], ["Yukimura Makoto"], "プラネテス ΠΛΑΝΗΤΕΣ", ["Yukimura, Makoto"]));
+    check("autre auteur affiché mais même titre d'origine : gardée", !other(["Solo", "나 혼자만"], ["Studio"], "나 혼자만", ["Chugong"]));
+    check("nom collé ou séparé (SankakuHead) : le même", !other(["Umaru"], ["Sankaku Head"], "干物妹", ["SankakuHead"]));
+    check("romanisation « Ohtaka » / « Ōtaka » : le même", !other(["Magi"], ["Ōtaka Shinobu"], "マギ", ["Ohtaka, Shinobu"]));
+    check("lecture entre chevrons, précision entre parenthèses : même titre",
+      !other(["干物妹!うまるちゃん (Manga)"], ["Quelqu'un"], "干物妹〈ひもうと〉! うまるちゃん", ["Autre"]));
+    check("long titre identique : même série malgré l'auteur affiché",
+      !other(["The Idolm@ster 2: The World Is All One!!"], ["Bandai Namco Games"], "アイドルマスター2", ["Yuuyuu"], ["The iDOLM@STER 2: The World Is All One!!"]));
+    check("🔴 auteur ou titre d'origine inconnu : dans le doute, gardée",
+      !other(["Bastard!!"], [], "후레자식", ["Kim, Carnby"]) && !other(["Bastard!!"], ["Hagiwara"], null, ["Kim, Carnby"]) &&
+      !isOtherSeries({ titles: ["Bastard!!"], authors: ["Hagiwara"] }, undefined));
+
+    const page = (title: string, author: string, alt: string, chapters: number) =>
+      `<h1 class="heading">${title}</h1><div class="alt_name">${alt}</div><div class="authors"><a class="author">${author}</a></div>` +
+      `<div class="chapters">${Array.from({ length: chapters }, (_, i) => `<div class="chapter"><a href="c${i + 1}">Chapter ${i + 1}</a></div>`).join("")}</div>`;
+    const pages: Record<string, string> = {
+      "bastard.1": page("Bastard!!", "Hagiwara Kazushi", "バスタード", 3),
+      "bastard.2": page("Bastard", "Carnby Kim", "후레자식", 2),
+    };
+    let searchResults = ["bastard.1", "bastard.2"];
+    let reads: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const slug = url.split("/manga/")[1];
+      reads.push(slug ?? "search");
+      const body = slug ? pages[slug]
+        : `${"<p>x</p>".repeat(3000)}<div id="book_list">${searchResults.map((s) => `<div class="item"><div class="title"><a href="/manga/${s}">${s === "bastard.1" ? "Bastard!!" : "Bastard"}</a></div></div>`).join("")}</div>`;
+      return { status: 200, ok: true, headers: { get: () => null }, text: async () => body } as unknown as Response;
+    }) as typeof fetch;
+    const scrape = (known?: string) => {
+      reads = [];
+      return new MangaKatanaScraper().scrapeChapters("Bastard", undefined, undefined, undefined, known, carnby);
+    };
+    try {
+      check("🔴 la recherche passe à la page suivante quand la première est une homonyme", (await scrape()).length === 2, reads);
+      const wrong = "https://mangakatana.com/manga/bastard.1/c3";
+      check("🔴 page déjà suivie mais d'une autre série : quittée, sans être relue",
+        (await scrape(wrong)).length === 2 && reads.join() === "bastard.1,search,bastard.2", reads);
+      check("page déjà suivie et juste : une seule requête",
+        (await scrape("https://mangakatana.com/manga/bastard.2/c1")).length === 2 && reads.length === 1, reads);
+      pages["bastard.3"] = page("Bastard Days", "Carnby Kim", "바스타드", 4);
+      searchResults = ["bastard.1", "bastard.3"];
+      check("🔴 après une page écartée, une autre série du même auteur ne la remplace pas", (await scrape()).length === 0, reads);
+      searchResults = ["bastard.1"];
+      check("🔴 seule l'homonyme existe : aucun chapitre plutôt que les siens", (await scrape()).length === 0, reads);
+      check("sans auteurs connus : choix par le titre, comme avant",
+        (await new MangaKatanaScraper().scrapeChapters("Bastard")).length === 3);
+      check("🔴 titre sans lettre latine : il n'égale pas tous les autres",
+        (await new MangaKatanaScraper().scrapeChapters("후레자식")).length === 0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
+
   {
     console.log("\n— Webhook applicatif : un confort qui ne doit jamais coûter le run");
     const {
