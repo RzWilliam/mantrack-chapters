@@ -341,8 +341,8 @@ async function main(): Promise<void> {
   console.log("\n— Weeb Central : les autres titres sont essayés, et l'auteur départage les homonymes");
   {
     const { WeebCentralScraper } = await import("../src/scrapers/weebCentralScraper");
-    type Result = [title: string, author: string];
-    const run = async (site: Record<string, Result[]>, title: string, english?: string, synonyms: string[] = [], authors: string[] = []) => {
+    type Result = [title: string, author: string, year?: number];
+    const run = async (site: Record<string, Result[]>, title: string, english?: string, synonyms: string[] = [], authors: string[] = [], startYear?: number) => {
       const scraper = new WeebCentralScraper();
       const queries: string[] = [];
       let picked: string | null = null;
@@ -356,13 +356,13 @@ async function main(): Promise<void> {
           const query = searchParams.get("text") ?? "";
           queries.push(query);
           return {
-            body: (site[query] ?? []).map(([name, author]) =>
+            body: (site[query] ?? []).map(([name, author, year]) =>
               `<article class="bg-base-300"><section><a href="https://weebcentral.com/series/${encodeURIComponent(name + "|" + author)}/T"><span class="text-ellipsis">${name}</span></a></section>` +
-              `<section class="hidden"><div><strong>Author(s): </strong><span><a>${author}</a>, </span></div></section></article>`).join(""),
+              `<section class="hidden"><div><strong>Year:</strong> <span>${year ?? ""}</span></div><div><strong>Author(s): </strong><span><a>${author}</a>, </span></div></section></article>`).join(""),
           };
         },
       });
-      await scraper.scrapeChapters(title, 1, synonyms, english, undefined, { authors });
+      await scraper.scrapeChapters(title, 1, synonyms, english, undefined, { authors, startYear });
       return { picked, queries };
     };
 
@@ -376,6 +376,12 @@ async function main(): Promise<void> {
     check("🔴 deux séries du même nom : l'auteur départage", r.picked === "Wind Breaker (NII Satoru)|NII Satoru" && r.queries.length === 1, r);
     r = await run({ "Wake Up": [["Wake Up Deadman", "KIM Yong-Hwan"]] }, "Wake Up, Girls!", undefined, [], ["gum"]);
     check("🔴 autre titre ET autre auteur : refusée (Wake Up, Girls!)", r.picked === null, r);
+    r = await run({ "Rainbow": [["Rainbow", "ABE George", 2002]] }, "Rainbow", undefined, ["Rainbow Warriors"], ["Kim, Jae-Hwan"], 1993);
+    check("🔴 titre court identique, autre auteur, autre époque : refusée (Rainbow)", r.picked === null, r);
+    r = await run({ "Rainbow": [["Rainbow", "ABE George"]] }, "Rainbow", undefined, [], ["Kim, Jae-Hwan"], 1993);
+    check("🔴 même cas, année absente du site : refusée", r.picked === null, r);
+    r = await run({ "Doom Breaker": [["Doom Breaker", "Blue-Deep", 2021]] }, "Doom Breaker", "Doom Breaker", [], ["Cheongdam"], 2021);
+    check("auteur écrit autrement, même année : gardée (Doom Breaker)", r.picked === "Doom Breaker|Blue-Deep", r);
     r = await run({ "Golden Time": [["Golden Time (Umechazuke)", "TAKEMIYA Yuyuko"]] }, "Light and Shadow", undefined, ["Golden Time"], ["Ryu Hyang"]);
     check("🔴 un titre court d'un autre auteur ne suffit pas", r.picked === null, r);
     r = await run({ "Citrus": [["Citrus", "SABURO Uta"], ["Citrus+", "SABURO Uta"]] }, "Citrus+", "Citrus+", [], ["Saburo Uta"]);
