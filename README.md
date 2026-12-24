@@ -199,6 +199,31 @@ reduced to one entry per number (`dedupeChapters`), compared as the column store
 > Likewise, "Prologue 1" never takes the place of "Chapter 1": on a clash, the series' most common
 > label wins (`preferMainLabel`).
 
+### Removing numbers a source has corrected
+
+Rows used to be added and updated, never removed. When a source fixed its numbering, the old numbers
+stayed forever: Asura listed Reality Quest up to 240, went back to 235, and the database kept 240. The
+app only notifies above the last number it announced, so readers would have heard nothing until 241.
+
+A missing number proves nothing by itself: some sources drop dozens of good chapters. On 2026-12-24
+Asura listed 65 of the 223 chapters stored for one series. So a number is removed only when **all** of
+these hold:
+
+- **There is proof.** Either the stored link is now listed under *another* number (MangaDex and Weeb
+  Central links don't depend on the number), or the source proves its list is complete. Only Asura does:
+  its page announces a `totalChapters`, which must match the list, and the link must belong to that series.
+- **It has been missing for 48h** of successful reads. A chapter pulled then put back must not notify
+  readers twice.
+- **It stays small**: 20 numbers and 10% of the source's chapters per series (3 are always allowed), and
+  100 per run (repository variable `CRON_MAX_RETIRED`, `0` turns removal off). Past a limit, nothing is removed.
+
+When the last number goes down, `series_notify_state` is lowered to the last real chapter, ignoring
+chapters found during the same pass so that they still notify. Reading progress is never touched.
+
+The report lists what was removed under **Numbers removed**, and what looks wrong but lacks proof under
+**Numbers to check**. MangaKatana and Rokari Comics can only appear in the second list. Only the cron
+removes anything: in the app, the feature is off.
+
 If anything looks off, `CHAPTER_DELTA_UPSERT=0` restores the previous behaviour without a
 deploy. A failed read also falls back to a full upsert on its own — when in doubt the code
 writes too much, never too little.

@@ -8,6 +8,11 @@ import {
 } from "./types";
 import { scraperManager, type ProviderError } from "./scrapers/scraperManager";
 import { dedupeChapters, selectChaptersToUpsert } from "./lib/chapterDelta";
+import {
+  reviewStaleChapters,
+  STALE_CONFIRM_MS,
+  type RetirementReport,
+} from "./lib/staleChapters";
 
 /**
  * Nombre de chapitres les plus récents systématiquement réécrits, même déjà en base
@@ -44,7 +49,27 @@ export interface LatestChapterCard {
   providers: LatestChapterProvider[];
 }
 
+/** Numéros à retirer pour une source, une fois toutes les écritures de la série faites. */
+interface PendingRetirement {
+  report: RetirementReport;
+  ids: string[];
+  movedTo: number | null;
+}
+
 export class ChapterService {
+  /** Retraits encore permis pendant ce run. `null` : aucun retrait (l'application). */
+  private retirementsLeft: number | null = null;
+
+  /**
+   * Autorise le retrait des numéros que la source a corrigés (cf. `lib/staleChapters`).
+   *
+   * 🔴 Désactivé par défaut, comme le coupe-circuit : ce service est aussi celui de
+   * l'application. Seul le cron l'active, avec un plafond pour tout le run.
+   */
+  enableRetirement(maxPerRun: number): void {
+    this.retirementsLeft = maxPerRun;
+  }
+
   /**
    * Get all providers
    */
@@ -392,8 +417,14 @@ export class ChapterService {
   private async saveChaptersWithStats(
     mangaId: number,
     providerId: string,
-    scrapedChapters: ScrapedChapter[]
-  ): Promise<{ chapters: Chapter[]; inserted: number; error?: string }> {
+    scrapedChapters: ScrapedChapter[],
+    providerName = ""
+  ): Promise<{
+    chapters: Chapter[];
+    inserted: number;
+    error?: string;
+    retirement?: PendingRetirement;
+  }> {
     if (scrapedChapters.length === 0) {
       return { chapters: [], inserted: 0 };
     }
@@ -416,6 +447,12 @@ export class ChapterService {
         `  ⧉ ${scrapedChapters.length - chapters.length} duplicate chapter number(s) ignored`
       );
     }
+
+    // Avant l'écriture : elle rafraîchit les dates sur lesquelles repose la confirmation.
+    const retirement =
+      existing && this.retirementsLeft !== null
+        ? await this.findRetirement(mangaId, providerId, providerName, scrapedChapters, existing)
+        : undefined;
 
     // ⚠️ `existing === null` = on ne PEUT pas savoir ce qui est neuf (lecture en
     // échec, ou écriture en delta désactivée). On compte alors tout comme neuf.
@@ -447,7 +484,7 @@ export class ChapterService {
     }
 
     if (toUpsert.length === 0) {
-      return { chapters: [], inserted: 0 };
+      return { chapters: [], inserted: 0, retirement };
     }
 
     const chaptersToUpsert = toUpsert.map((chapter) => ({
@@ -489,7 +526,130 @@ export class ChapterService {
       };
     }
 
-    return { chapters: data || [], inserted };
+    return { chapters: data || [], inserted, retirement };
+  }
+
+  /**
+   * Numéros de cette source à retirer, ou à signaler. Ne modifie rien.
+   *
+   * La confirmation dans le temps se lit dans `updated_at`, sans rien stocker de plus : les
+   * chapitres récents sont réécrits à chaque passage tant que la source les liste. Un
+   * numéro resté 48 h de plus que ses voisins sans réécriture a donc été absent pendant
+   * 48 h de passages réussis, et pas seulement aujourd'hui.
+   */
+  private async findRetirement(
+    mangaId: number,
+    providerId: string,
+    provider: string,
+    scraped: ScrapedChapter[],
+    existing: Map<number, string | null>
+  ): Promise<PendingRetirement | undefined> {
+    const { stale, movedTo, held, reason } = reviewStaleChapters(scraped, existing);
+    const report: RetirementReport = { mangaId, provider, retired: [], held, reason };
+    const heldOnly = held.length > 0 ? { report, ids: [], movedTo: null } : undefined;
+    if (stale.length === 0) return heldOnly;
+
+    const stored = () =>
+      supabaseAdmin
+        .from("chapters")
+        .select("id, chapter_number, updated_at")
+        .eq("manga_id", mangaId)
+        .eq("provider_id", providerId);
+    const [missing, latest] = await Promise.all([
+      stored().in("chapter_number", stale),
+      stored()
+        .not("chapter_number", "in", `(${stale.join(",")})`)
+        .order("updated_at", { ascending: false })
+        .limit(1),
+    ]);
+    if (missing.error || latest.error || !missing.data.length || !latest.data.length) {
+      return heldOnly;
+    }
+
+    const rows = missing.data as { id: string; chapter_number: number; updated_at: string }[];
+    const lastSeen = Math.max(...rows.map((row) => Date.parse(row.updated_at)));
+    if (Date.parse(latest.data[0].updated_at) - lastSeen < STALE_CONFIRM_MS) return heldOnly;
+
+    const retired = rows.map((row) => row.chapter_number).sort((a, b) => a - b);
+    return { report: { ...report, retired }, ids: rows.map((row) => row.id), movedTo };
+  }
+
+  /** Retire les numéros confirmés, puis redescend le repère de notification s'il le faut. */
+  private async retire(
+    mangaId: number,
+    { report, ids, movedTo }: PendingRetirement,
+    startedAt: string
+  ): Promise<RetirementReport> {
+    if (ids.length === 0) return report;
+    const kept = (reason: string): RetirementReport => ({
+      ...report,
+      retired: [],
+      held: [...report.held, ...report.retired],
+      reason,
+    });
+
+    // Réservé AVANT tout `await` : des séries traitées en parallèle partagent ce plafond.
+    if ((this.retirementsLeft ?? 0) < ids.length) return kept("run limit reached");
+    this.retirementsLeft = (this.retirementsLeft ?? 0) - ids.length;
+
+    const { error } = await supabaseAdmin.from("chapters").delete().in("id", ids);
+    if (error) return kept(`not removed (${error.message})`);
+    console.log(
+      `  🧹 ${report.provider}: ${ids.length} number(s) no longer listed, removed: ${report.retired.join(", ")}`
+    );
+
+    try {
+      const marker = await this.lowerNotifyMarker(mangaId, movedTo, startedAt);
+      return marker ? { ...report, marker } : report;
+    } catch (error) {
+      return {
+        ...report,
+        markerError: error instanceof Error ? error.message : "Unknown error",
+      };
+    }
+  }
+
+  /**
+   * Ramène le repère de notification au dernier chapitre réel.
+   *
+   * 🔴 L'application ne notifie que ce qui DÉPASSE ce repère, et ne le fait jamais
+   * redescendre : resté au numéro retiré, il rendrait la série muette jusqu'à ce qu'elle
+   * le dépasse. Les chapitres arrivés pendant ce passage ne comptent pas, sinon ils
+   * passeraient pour déjà annoncés. Un chapitre renuméroté, lui, l'a déjà été : son
+   * nouveau numéro compte.
+   */
+  private async lowerNotifyMarker(
+    mangaId: number,
+    movedTo: number | null,
+    startedAt: string
+  ): Promise<RetirementReport["marker"]> {
+    const last = await supabaseAdmin
+      .from("chapters")
+      .select("chapter_number, provider:providers!inner(enabled)")
+      .eq("manga_id", mangaId)
+      .eq("provider.enabled", true)
+      .lt("created_at", startedAt)
+      .order("chapter_number", { ascending: false })
+      .limit(1);
+    if (last.error) throw new Error(last.error.message);
+    const to = Math.max(last.data[0]?.chapter_number ?? -Infinity, movedTo ?? -Infinity);
+    if (!Number.isFinite(to)) return undefined;
+
+    const state = await supabaseAdmin
+      .from("series_notify_state")
+      .select("last_notified_chapter")
+      .eq("manga_id", mangaId)
+      .gt("last_notified_chapter", to);
+    if (state.error) throw new Error(state.error.message);
+    if (state.data.length === 0) return undefined;
+
+    const { error } = await supabaseAdmin
+      .from("series_notify_state")
+      .update({ last_notified_chapter: to, updated_at: new Date().toISOString() })
+      .eq("manga_id", mangaId)
+      .gt("last_notified_chapter", to);
+    if (error) throw new Error(error.message);
+    return { from: state.data[0].last_notified_chapter, to };
   }
 
   /**
@@ -875,12 +1035,15 @@ export class ChapterService {
      * car les autres sources, elles, ont pu être enregistrées.
      */
     saveErrors: ProviderError[];
+    /** Numéros retirés ou à vérifier (cron seulement). Champ additif. */
+    retirements?: RetirementReport[];
     /** Coût irréductible de la série (provider le plus lent, hors attente de jeton). */
     busyMs: number;
     /** Plus longue attente d'un jeton de source sur cette série. */
     waitedMs: number;
     error?: string;
   }> {
+    const startedAt = new Date().toISOString();
     try {
       console.log(
         `Updating chapters for: ${mangaTitle} (type: ${
@@ -951,6 +1114,7 @@ export class ChapterService {
         chaptersNew: number;
       }> = [];
       const saveErrors: ProviderError[] = [];
+      const pendingRetirements: PendingRetirement[] = [];
       let totalAdded = 0;
       let totalNew = 0;
 
@@ -989,10 +1153,12 @@ export class ChapterService {
           chapters: savedChapters,
           inserted,
           error: saveError,
+          retirement,
         } = await this.saveChaptersWithStats(
           mangaId,
           provider.id,
-          scrapedChapters
+          scrapedChapters,
+          foundProvider
         );
 
         // Le refus d'une source ne prive pas la série des suivantes.
@@ -1009,6 +1175,13 @@ export class ChapterService {
 
         totalAdded += savedChapters.length;
         totalNew += inserted;
+        if (retirement) pendingRetirements.push(retirement);
+      }
+
+      // Une source après l'autre : chacune relit le dernier chapitre laissé par la précédente.
+      const retirements: RetirementReport[] = [];
+      for (const pending of pendingRetirements) {
+        retirements.push(await this.retire(mangaId, pending, startedAt));
       }
 
       console.log(
@@ -1022,6 +1195,7 @@ export class ChapterService {
         providers: providerResults,
         errors,
         saveErrors,
+        retirements,
         busyMs,
         waitedMs,
         ...(saveErrors.length > 0 && {

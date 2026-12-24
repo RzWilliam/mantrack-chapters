@@ -27,6 +27,7 @@ import { scraperStats } from "../lib/scraperStats";
 import { listEndedBehind } from "../lib/endedSeries";
 import {
   buildProviderAlerts,
+  buildRetirementAlerts,
   buildRunSummary,
   buildSaveFailureAlerts,
   emitAlerts,
@@ -40,6 +41,7 @@ import {
   collectNotifiableMalIds,
   notifyApp,
 } from "../lib/appWebhook";
+import type { RetirementReport } from "../lib/staleChapters";
 import {
   DEFAULT_TIERS,
   parseTiers,
@@ -94,6 +96,14 @@ const FLUSH_EVERY = Number(process.env.CRON_FLUSH_EVERY) || 200;
 // Erreurs consécutives tolérées sur une même source avant de l'écarter pour le reste
 // du run (cf. `scraperManager.enableCircuitBreaker`).
 const BREAKER_THRESHOLD = Number(process.env.CRON_BREAKER_THRESHOLD) || 10;
+
+// Chapitres retirés au plus pendant un run, toutes séries confondues : au-delà, c'est une
+// source qui a changé, pas des numéros corrigés. `0` désactive tout retrait.
+const MAX_RETIRED_PER_RUN = (() => {
+  const raw = process.env.CRON_MAX_RETIRED?.trim();
+  const parsed = Number(raw);
+  return raw && Number.isFinite(parsed) && parsed >= 0 ? parsed : 100;
+})();
 
 // Nombre d'échecs détaillés dans le log final. Au-delà, on ne fait plus que compter :
 // le bilan de run et les annotations disent déjà l'essentiel.
@@ -322,6 +332,8 @@ async function updateChapters(): Promise<RunOutcome> {
     const mangaWaitDurations: number[] = [];
     /** Écritures de chapitres refusées par la base, pour le bilan et l'alerte. */
     const saveFailures: SaveFailure[] = [];
+    /** Numéros retirés ou à vérifier, pour le bilan. */
+    const retirements: Array<RetirementReport & { title: string }> = [];
 
     // Step 1: Get all distinct manga_ids that have chapters in the database,
     // avec la date de leur dernier chapitre (pour le palier de cadence).
@@ -443,6 +455,7 @@ async function updateChapters(): Promise<RunOutcome> {
     );
 
     const chapterService = new ChapterService();
+    if (MAX_RETIRED_PER_RUN > 0) chapterService.enableRetirement(MAX_RETIRED_PER_RUN);
 
     // Tampon des séries mises à jour avec succès, vidé en base tous les FLUSH_EVERY.
     //
@@ -504,6 +517,10 @@ async function updateChapters(): Promise<RunOutcome> {
 
           for (const failure of updatedChapters.saveErrors) {
             saveFailures.push({ title: manga.title, ...failure });
+          }
+
+          for (const entry of updatedChapters.retirements ?? []) {
+            retirements.push({ title: manga.title, ...entry });
           }
 
           if (!updatedChapters.success) {
@@ -615,12 +632,14 @@ async function updateChapters(): Promise<RunOutcome> {
         providers,
         trippedProviders,
         saveFailures,
+        retirements,
       })
     );
 
     // Annotations GitHub : un bilan que personne n'ouvre n'alerte personne.
     emitAlerts([
       ...buildSaveFailureAlerts(saveFailures),
+      ...buildRetirementAlerts(retirements),
       ...buildProviderAlerts(providers),
       ...trippedProviders.map(
         (p) => `${p}: circuit breaker opened — skipped for the rest of the run`
