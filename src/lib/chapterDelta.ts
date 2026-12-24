@@ -62,7 +62,7 @@ export interface ChapterSelection {
  * déjà enregistré. L'écriture `e2` arrondit la valeur DÉCIMALE, comme Postgres :
  * `51.025 * 100` vaut 5102.499… en flottant et tomberait du mauvais côté.
  */
-function storedNumber(chapterNumber: number): number {
+export function storedNumber(chapterNumber: number): number {
   return Number(`${Math.round(Number(`${chapterNumber}e2`))}e-2`) || chapterNumber;
 }
 

@@ -1,5 +1,6 @@
 import { ScrapedChapter } from "../types";
 import { scraperSignal } from "../lib/http";
+import { declareFullListing } from "../lib/staleChapters";
 import * as cheerio from "cheerio";
 
 export interface AsuraSearchResult {
@@ -381,6 +382,45 @@ export class AsuraComicScraper {
     }
   }
 
+  /** Props de l'îlot Astro qui alimente la liste des chapitres, ou `null` s'il est illisible. */
+  private chapterIsland(
+    $: ReturnType<typeof cheerio.load>
+  ): { chapters: unknown[]; totalChapters?: unknown } | null {
+    for (const element of $("astro-island[props]").toArray()) {
+      try {
+        // Cheerio décode déjà les entités de l'attribut (`&quot;` → `"`).
+        const island = unwrapAstroProps(JSON.parse($(element).attr("props") || ""));
+        if (isRecord(island) && Array.isArray(island.chapters)) {
+          return { chapters: island.chapters, totalChapters: island.totalChapters };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Tous les numéros de la série, verrouillés compris, si la page PROUVE les donner tous :
+   * autant de chapitres dans l'îlot que son `totalChapters`. Sinon `null`.
+   * (Relevé du 2026-12-24 : égalité sur les 162 pages de série existantes.)
+   */
+  private fullChapterNumbers(
+    island: { chapters: unknown[]; totalChapters?: unknown } | null
+  ): number[] | null {
+    if (!island || island.chapters.length === 0) return null;
+    if (island.totalChapters !== island.chapters.length) return null;
+    const numbers = island.chapters.map((entry) =>
+      isRecord(entry) ? parseFloat(String(entry.number)) : NaN
+    );
+    return numbers.every(Number.isFinite) ? numbers : null;
+  }
+
+  /** `…/comics/reality-quest-6e0e08db/…` → `reality-quest` : le suffixe change, pas la série. */
+  private seriesSlug(url: string): string | null {
+    return url.match(/\/comics\/([^/?#]+?)(?:-[0-9a-f]{8})?(?:[/?#]|$)/)?.[1] ?? null;
+  }
+
   /**
    * Numéros des chapitres verrouillés (accès anticipé payant) sur une page série.
    *
@@ -400,50 +440,33 @@ export class AsuraComicScraper {
    *   introuvable/illisible — un `null` veut dire « on ne sait pas », pas
    *   « aucun verrou », et l'appelant doit le signaler.
    */
-  private lockedChapterNumbers(html: string): Set<number> | null {
-    const $ = cheerio.load(html);
+  private lockedChapterNumbers(island: { chapters: unknown[] } | null): Set<number> | null {
+    if (!island) return null;
     const locked = new Set<number>();
     const now = Date.now();
-    let found = false;
 
-    $("astro-island[props]").each((_, element) => {
-      if (found) return;
+    for (const entry of island.chapters) {
+      if (!isRecord(entry)) continue;
 
-      let props: unknown;
-      try {
-        // Cheerio décode déjà les entités de l'attribut (`&quot;` → `"`).
-        props = JSON.parse($(element).attr("props") || "");
-      } catch {
-        return;
-      }
-
-      const island = unwrapAstroProps(props);
-      if (!isRecord(island) || !Array.isArray(island.chapters)) return;
-
-      found = true;
-      for (const entry of island.chapters) {
-        if (!isRecord(entry)) continue;
-
-        const number =
-          typeof entry.number === "number"
-            ? entry.number
-            : typeof entry.number === "string"
-              ? parseFloat(entry.number)
-              : NaN;
-        if (!Number.isFinite(number)) continue;
-
-        const until =
-          typeof entry.early_access_until === "string"
-            ? Date.parse(entry.early_access_until)
+      const number =
+        typeof entry.number === "number"
+          ? entry.number
+          : typeof entry.number === "string"
+            ? parseFloat(entry.number)
             : NaN;
+      if (!Number.isFinite(number)) continue;
 
-        if (entry.is_premium === true || (Number.isFinite(until) && until > now)) {
-          locked.add(number);
-        }
+      const until =
+        typeof entry.early_access_until === "string"
+          ? Date.parse(entry.early_access_until)
+          : NaN;
+
+      if (entry.is_premium === true || (Number.isFinite(until) && until > now)) {
+        locked.add(number);
       }
-    });
+    }
 
-    return found ? locked : null;
+    return locked;
   }
 
   /**
@@ -458,7 +481,8 @@ export class AsuraComicScraper {
     // ferait annoncer aux utilisateurs un chapitre qu'ils ne peuvent pas ouvrir,
     // et — plus gênant — il resterait ensuite en base comme « déjà vu », donc sa
     // sortie publique quelques heures plus tard ne déclencherait plus rien.
-    const locked = this.lockedChapterNumbers(html);
+    const island = this.chapterIsland($);
+    const locked = this.lockedChapterNumbers(island);
     if (locked === null) {
       // Ni exception ni filtrage : la page reste exploitable, mais on ne sait
       // plus reconnaître les verrous. À traiter comme un changement de markup.
@@ -526,6 +550,15 @@ export class AsuraComicScraper {
       );
 
       uniqueChapters.sort((a, b) => b.chapter_number - a.chapter_number);
+
+      const numbers = this.fullChapterNumbers(island);
+      const series = this.seriesSlug(mangaUrl);
+      if (numbers && series) {
+        declareFullListing(uniqueChapters, {
+          numbers,
+          owns: (link) => this.seriesSlug(link) === series,
+        });
+      }
 
       console.log(`Found ${uniqueChapters.length} chapters`);
       return uniqueChapters;

@@ -12,6 +12,7 @@
 
 import { appendFileSync } from "node:fs";
 import type { ProviderAggregate } from "./scraperStats";
+import type { RetirementReport } from "./staleChapters";
 
 /** Formate une durée : `840ms`, `2.9s`, `1m04s`. */
 export function fmtMs(ms: number): string {
@@ -84,6 +85,8 @@ export interface RunSummaryInput {
   trippedProviders: string[];
   /** Écritures de chapitres refusées par la base pendant ce run. */
   saveFailures: SaveFailure[];
+  /** Numéros retirés ou à vérifier. Absent : le retrait n'est pas activé. */
+  retirements?: Array<RetirementReport & { title: string }>;
 }
 
 /**
@@ -114,6 +117,7 @@ export function buildRunSummary(input: RunSummaryInput): string[] {
 
   const alerts = [
     ...buildSaveFailureAlerts(input.saveFailures),
+    ...buildRetirementAlerts(input.retirements ?? []),
     ...buildProviderAlerts(input.providers),
   ];
 
@@ -185,6 +189,7 @@ export function buildRunSummary(input: RunSummaryInput): string[] {
           "",
         ]
       : []),
+    ...buildRetirementSection(input.retirements ?? []),
     "### Per series",
     "",
     `median ${fmtMs(percentile(sorted, 50))} · p95 ${fmtMs(
@@ -325,6 +330,58 @@ export function buildSaveFailureAlerts(failures: SaveFailure[]): string[] {
   return [
     `database: chapters not saved for ${series} series (${failures.length} source(s) refused) — retried on the next run`,
   ];
+}
+
+const listNumbers = (numbers: number[]) =>
+  numbers.length > MAX_LISTED_SAVE_FAILURES
+    ? `${numbers.slice(0, MAX_LISTED_SAVE_FAILURES).join(", ")}, … (${numbers.length})`
+    : numbers.join(", ");
+
+/** Trace de chaque retrait, et des numéros douteux laissés en place. */
+function buildRetirementSection(entries: NonNullable<RunSummaryInput["retirements"]>): string[] {
+  const removed = entries.filter((e) => e.retired.length > 0);
+  const held = entries.filter((e) => e.held.length > 0);
+  return [
+    ...(removed.length
+      ? [
+          "### Numbers removed",
+          "",
+          "The source renumbered these chapters or no longer has them, for at least 48h.",
+          "",
+          ...removed.map(
+            (e) =>
+              `- ${e.title} (${e.mangaId}) — ${e.provider}: ${e.retired.join(", ")}${
+                e.marker ? ` — notification marker ${e.marker.from} → ${e.marker.to}` : ""
+              }`
+          ),
+          "",
+        ]
+      : []),
+    ...(held.length
+      ? [
+          "### Numbers to check",
+          "",
+          "Stored but not listed by the source. Nothing was removed.",
+          "",
+          ...held.map(
+            (e) => `- ${e.title} (${e.mangaId}) — ${e.provider}, ${e.reason}: ${listNumbers(e.held)}`
+          ),
+          "",
+        ]
+      : []),
+  ];
+}
+
+/** Un repère non redescendu rend la série muette, et aucun passage suivant ne le rattrape. */
+export function buildRetirementAlerts(
+  entries: NonNullable<RunSummaryInput["retirements"]>
+): string[] {
+  return entries
+    .filter((e) => e.markerError)
+    .map(
+      (e) =>
+        `${e.title} (${e.mangaId}): notification marker not lowered (${e.markerError}) — readers may miss alerts`
+    );
 }
 
 /**

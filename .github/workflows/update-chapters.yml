@@ -105,6 +105,8 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           CRON_CONCURRENCY: ${{ github.event.inputs.concurrency }}
           CRON_SOURCE_CONCURRENCY: ${{ github.event.inputs.source_concurrency }}
+          # Variable du dépôt, facultative : 0 coupe tout retrait de chapitre.
+          CRON_MAX_RETIRED: ${{ vars.CRON_MAX_RETIRED }}
           # Notification de fin de run vers l'application (push aux lecteurs).
           #
           # ⚠️ Volontairement ABSENTES de l'étape « Verify environment variables »

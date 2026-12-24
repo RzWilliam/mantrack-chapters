@@ -480,6 +480,141 @@ async function main(): Promise<void> {
     }
   }
 
+  console.log("\n— Numéros corrigés par la source : retirés sur preuve, jamais en masse");
+  {
+    const { reviewStaleChapters } = await import("../src/lib/staleChapters");
+    const { AsuraComicScraper } = await import("../src/scrapers/asuraComicScraper");
+    const { ChapterService } = await import("../src/chapterService");
+    const { scraperManager } = await import("../src/scrapers/scraperManager");
+    const { supabase } = await import("../src/lib/supabase");
+    const { supabaseAdmin } = await import("../src/lib/supabaseAdmin");
+
+    const range = (to: number, from = 1) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const link = (n: number, hash = "6e0e08db") => `https://asurascans.com/comics/reality-quest-${hash}/chapter/${n}`;
+    const asura = new AsuraComicScraper() as unknown as {
+      parseChapters(html: string, url: string): ScrapedChapter[];
+    };
+    const page = (numbers: number[], { total = numbers.length, locked = [] as number[], slug = "reality-quest" } = {}) => {
+      const chapters = numbers.map((n) => `[0,{"number":[0,${n}],"is_premium":[0,${locked.includes(n)}]}]`);
+      const props = `{"chapters":[1,[${chapters}]],"totalChapters":[0,${total}]}`.replace(/"/g, "&quot;");
+      const links = numbers.map((n) => `<a href="/comics/${slug}-6e0e08db/chapter/${n}">${n}</a>`).join("");
+      return asura.parseChapters(
+        `<astro-island props="${props}"></astro-island><div class="divide-y">${links}</div>`,
+        `https://asurascans.com/comics/${slug}-6e0e08db`
+      );
+    };
+    const base = (numbers: number[]) => new Map<number, string | null>(numbers.map((n) => [n, link(n, "7de80a82")]));
+
+    let r = reviewStaleChapters(page(range(235)), base(range(240)));
+    check("🔴 Reality Quest : Asura revenu de 240 à 235, les cinq numéros en trop sont retirables",
+      r.stale.join() === "236,237,238,239,240" && r.held.length === 0, r);
+    r = reviewStaleChapters(page(range(235), { total: 240 }), base(range(240)));
+    check("🔴 page partielle (moins de chapitres que le total annoncé) : rien n'est retirable",
+      r.stale.length === 0 && r.held.length === 5 && r.reason === "no proof", r);
+    r = reviewStaleChapters(page(range(236), { locked: [236] }), base(range(236)));
+    check("chapitre repassé en accès payant : toujours listé, donc gardé", r.stale.length === 0 && r.held.length === 0, r);
+    r = reviewStaleChapters(page(range(235), { slug: "another-quest" }), base(range(240)));
+    check("🔴 page d'une AUTRE série : ne prouve rien sur celle-ci", r.stale.length === 0, r);
+    r = reviewStaleChapters(page(range(65)), base(range(223)));
+    check("🔴 source qui a retiré 158 chapitres sur 223 : au-delà du plafond, tout est gardé",
+      r.stale.length === 0 && r.held.length === 158 && r.reason === "too many at once", r);
+
+    const at = (n: number, id: string) => ({ chapter_number: n, link: id, release_date: null }) as ScrapedChapter;
+    r = reviewStaleChapters([at(1, "a"), at(922, "b")], new Map([[1, "a"], [922, "b"], [923, "b"]]));
+    check("🔴 même lien désormais sous un autre numéro : preuve suffisante sans liste complète",
+      r.stale.join() === "923" && r.movedTo === 922, r);
+    r = reviewStaleChapters([at(1, "a"), at(3, "c")], new Map([[1, "a"], [2, "b"], [3, "c"], [4, "d"]]));
+    check("🔴 numéro simplement absent : jamais retiré, signalé seulement s'il dépasse le dernier listé",
+      r.stale.length === 0 && r.held.join() === "4", r);
+
+    // Base en mémoire : juste ce que lit et écrit le retrait.
+    const day = 24 * 60 * 60 * 1000;
+    let stored: Array<{ id: string; chapter_number: number; link: string; updated_at: string }> = [];
+    let marker = 240;
+    let markerBroken = false;
+    const seed = (absentForMs: number) => {
+      marker = 240;
+      stored = range(240).map((n) => ({
+        id: `id${n}`, chapter_number: n, link: link(n),
+        updated_at: new Date(Date.now() - (n > 235 ? absentForMs : 0)).toISOString(),
+      }));
+    };
+    const json = (body: unknown, status = 200) =>
+      new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const fakeDatabase = async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const listOf = (value: string | null) => (value?.match(/\((.*)\)/)?.[1] ?? "").split(",");
+      if (url.pathname.endsWith("/providers")) {
+        return json(url.searchParams.has("chapters.manga_id") ? [] : { id: "asura", name: "Asura" });
+      }
+      if (url.pathname.endsWith("/series_notify_state")) {
+        if (markerBroken) return json({ message: "permission denied" }, 403);
+        const above = marker > Number(url.searchParams.get("last_notified_chapter")?.replace("gt.", ""));
+        if (method === "GET") return json(above ? [{ last_notified_chapter: marker }] : []);
+        if (above) marker = JSON.parse(String(init?.body)).last_notified_chapter;
+        return json(null, 204);
+      }
+      if (method === "DELETE") {
+        const ids = new Set(listOf(url.searchParams.get("id")));
+        stored = stored.filter((row) => !ids.has(row.id));
+        return json(null, 204);
+      }
+      if (method === "POST") return json(JSON.parse(String(init?.body)), 201);
+      const filter = url.searchParams.get("chapter_number");
+      const numbers = new Set(listOf(filter).map(Number));
+      let rows = stored.filter((row) =>
+        !filter || (filter.startsWith("not.") ? !numbers.has(row.chapter_number) : numbers.has(row.chapter_number)));
+      if (url.searchParams.get("order") === "chapter_number.desc") rows = [...rows].reverse();
+      const limit = Number(url.searchParams.get("limit"));
+      return json(limit ? rows.slice(0, limit) : rows);
+    };
+    for (const client of [supabase, supabaseAdmin]) {
+      (client as unknown as { rest: { fetch: typeof fakeDatabase } }).rest.fetch = fakeDatabase;
+    }
+    const realScrape = scraperManager.scrapeWithAllProviders;
+    scraperManager.scrapeWithAllProviders = async () => ({
+      results: [{ provider: "Asura", chapters: page(range(235)) }],
+      errors: [], attempted: 1, skipped: [], busyMs: 1, waitedMs: 0,
+    });
+    const run = (max: number | null) => {
+      const service = new ChapterService();
+      if (max !== null) service.enableRetirement(max);
+      return service.updateChaptersFromAllProviders(151157, "Reality Quest", "Manhwa", 151157);
+    };
+    try {
+      seed(3 * day);
+      let out = await run(100);
+      check("🔴 absents depuis 3 jours : retirés, et le repère de notification redescend au vrai dernier",
+        stored.length === 235 && marker === 235 && out.retirements?.[0]?.marker?.to === 235, out.retirements);
+      const report = buildRunSummary({
+        ...baseSummary, mangaDurations: [1], mangaBusyDurations: [1], mangaWaitDurations: [0],
+        sourceConcurrency: 0, tierBreakdown: [],
+        retirements: (out.retirements ?? []).map((e) => ({ title: "Reality Quest", ...e })),
+      }).join("\n");
+      check("… et le bilan nomme la série, la source, les numéros et le repère",
+        report.includes("- Reality Quest (151157) — Asura: 236, 237, 238, 239, 240 — notification marker 240 → 235"), report);
+
+      seed(day);
+      out = await run(100);
+      check("🔴 absents depuis 1 jour : gardés, la source peut les remettre", stored.length === 240 && marker === 240, out.retirements);
+      seed(3 * day);
+      out = await run(4);
+      check("🔴 plafond du run atteint : rien n'est retiré, et c'est dit",
+        stored.length === 240 && out.retirements?.[0]?.reason === "run limit reached", out.retirements);
+      out = await run(null);
+      check("🔴 sans activation (l'application) : aucun retrait", stored.length === 240 && out.retirements?.length === 0, out.retirements);
+
+      markerBroken = true;
+      out = await run(100);
+      const { buildRetirementAlerts } = await import("../src/lib/runSummary");
+      check("🔴 repère non redescendu : une alerte, la série deviendrait muette",
+        buildRetirementAlerts((out.retirements ?? []).map((e) => ({ title: "Reality Quest", ...e }))).length === 1, out.retirements);
+    } finally {
+      scraperManager.scrapeWithAllProviders = realScrape;
+    }
+  }
+
   console.log("\n— Ordonnancement des sources : identique à la logique dupliquée d'avant");
   {
     const reference = (enabled: ScraperConfig[], normalizedType: string) => {
