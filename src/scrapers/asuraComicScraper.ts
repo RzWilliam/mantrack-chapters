@@ -1,11 +1,61 @@
 import { ScrapedChapter } from "../types";
 import { scraperSignal } from "../lib/http";
 import { declareFullListing } from "../lib/staleChapters";
+import { sharesAuthor, titleKey, type SeriesIdentity } from "../lib/seriesIdentity";
 import * as cheerio from "cheerio";
 
-export interface AsuraSearchResult {
+const HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.5",
+  Connection: "keep-alive",
+};
+
+/** Durée de vie de la liste des séries : un run du cron la lit une fois, le site au plus une fois par heure. */
+const CATALOGUE_TTL_MS = 60 * 60 * 1000;
+
+/** Pages de la liste demandées de front. */
+const CATALOGUE_CONCURRENCY = 3;
+
+/** À partir de ce nombre de mots, un titre identique suffit à reconnaître la série. */
+const DISTINCTIVE_TITLE_WORDS = 3;
+
+/**
+ * Pages dont Asura a rempli les autres titres avec ceux d'une AUTRE série (résumé et titre
+ * relus le 2026-12-24). Pour elles, seul le titre affiché compte.
+ */
+const MIXED_UP_PAGES = new Set([
+  "after-the-moonlight-falls-trial", // porte aussi ceux de la première adaptation
+  "doctors-rebirth", // porte aussi ceux de « A True Doctor »
+  "heavenly-demon-instructor", // porte ceux de « Heavenly Demon Reborn! »
+  "sss-class-gacha-hunter", // porte ceux de « SSS-Class Revival Hunter »
+  "the-time-of-the-terminally-ill-extra", // porte ceux de « Bad Deeds of the Terminally Ill Empress »
+  "tomb-raider-kin-g", // « End Line », la suite : porte aussi ceux de « Tomb Raider King »
+  "god-tier-extras-ultimate-guide-remake", // porte aussi ceux de la première version
+]);
+
+/** « 헬무트 » (Helmut) nomme deux séries : un titre d'origine plus court, d'un seul mot, ne suffit pas. */
+const DISTINCTIVE_NATIVE_LETTERS = 4;
+
+const HANGUL = /\p{Script=Hangul}/u;
+
+/** « Necromancer Academy and the Genius Summoner » et « Necromancer Academy's Genius Summoner ». */
+function withoutSmallWords(title: string): string {
+  return titleKey(title.replace(/['’]s\b|\b(?:the|a|an|and)\b/gi, ""));
+}
+
+/** Une série de la liste d'Asura. */
+export interface AsuraSeries {
+  slug: string;
   title: string;
   url: string;
+  titleKey: string;
+  /** Tous ses titres, celui affiché compris, sous forme comparable. */
+  keys: Set<string>;
+  /** Asura donne-t-il son titre coréen ? */
+  hasKoreanTitle: boolean;
+  authors: string[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -45,310 +95,168 @@ function unwrapAstroProps(value: unknown): unknown {
 export class AsuraComicScraper {
   private baseUrl = "https://asurascans.com";
 
+  private catalogue: { series: Promise<AsuraSeries[]>; readAt: number } | null = null;
+
   /**
    * Main method to scrape chapters for a manga title
-   * @param mangaTitle - Titre du manga
-   * @param malId - MAL ID (non utilisé par AsuraComic, mais requis par l'interface)
-   * @param titleSynonyms - Optional array of alternative titles to try
-   * @param titleEnglish - Optional English title
+   *
+   * 🔴 La série est cherchée dans la liste COMPLÈTE d'Asura, pas par sa recherche suivie
+   * d'un score de ressemblance. L'ancien score jetait les mots de moins de trois lettres :
+   * « Pick Me Up » devenait « pick », et sa page « Pick Me Up, Infinite Gacha » était
+   * refusée. À l'inverse, il acceptait des séries différentes aux titres proches.
    */
-  async scrapeChapters(mangaTitle: string, malId?: number, titleSynonyms?: string[], titleEnglish?: string): Promise<ScrapedChapter[]> {
+  async scrapeChapters(
+    mangaTitle: string,
+    malId?: number,
+    titleSynonyms?: string[],
+    titleEnglish?: string,
+    _knownLink?: string,
+    identity?: SeriesIdentity
+  ): Promise<ScrapedChapter[]> {
     try {
-      console.log(`Scraping AsuraComic for: ${mangaTitle}${malId ? ` (MAL ID: ${malId})` : ''}`);
-      if (titleSynonyms && titleSynonyms.length > 0) {
-        console.log(`Available synonyms: ${titleSynonyms.join(', ')}`);
-      }
-
-      // ⚠️ Depuis le contrat d'erreur (cf. `./types.ts`), `searchManga` LÈVE au lieu
-      // de renvoyer `[]`. Or Asura enchaîne jusqu'à 4 recherches (titre, titre
-      // anglais, synonyme, mots-clés) : laisser la 1re erreur remonter telle quelle
-      // annulerait tous les replis — précisément là où cette série a ses chances.
-      // On retient donc l'erreur et on ne la relance QUE si aucune tentative n'a
-      // abouti : une panne reste visible, un hoquet ne coûte plus les replis.
-      let lastSearchError: unknown = null;
-      const trySearch = async (
-        title: string,
-        tryKeywords: boolean
-      ): Promise<AsuraSearchResult[]> => {
-        try {
-          return await this.searchManga(title, tryKeywords);
-        } catch (error) {
-          lastSearchError = error;
-          console.warn(`Asura search failed for "${title}":`, error);
-          return [];
-        }
-      };
-
-      // Step 1: Search for the manga with main title (no keyword fallback)
-      let searchResults = await trySearch(mangaTitle, false);
-      let titleUsedForSearch = mangaTitle;
-      let bestMatch = searchResults.length > 0 ? this.findBestMatch(titleUsedForSearch, searchResults) : null;
-
-      // Step 1.5: If no match and we have titleEnglish, try it (no keyword fallback)
-      if (!bestMatch && titleEnglish && titleEnglish !== mangaTitle) {
-        console.log(`No match with main title, trying English title: "${titleEnglish}"`);
-        searchResults = await trySearch(titleEnglish, false);
-        titleUsedForSearch = titleEnglish;
-
-        if (searchResults.length > 0) {
-          bestMatch = this.findBestMatch(titleUsedForSearch, searchResults);
-          if (bestMatch) {
-            console.log(`Found match using English title: "${titleUsedForSearch}"`);
-          }
-        }
-      }
-
-      // Step 1.75: If still no match (or titleEnglish was null/equal to title) and we have synonyms, try the first synonym (no keyword fallback)
-      if (!bestMatch && titleSynonyms && titleSynonyms.length > 0) {
-        const firstSynonym = titleSynonyms[0];
-        console.log(`No match with main title${titleEnglish && titleEnglish !== mangaTitle ? ' or English title' : ''}, trying first synonym: "${firstSynonym}"`);
-        searchResults = await trySearch(firstSynonym, false);
-        titleUsedForSearch = firstSynonym;
-
-        if (searchResults.length > 0) {
-          bestMatch = this.findBestMatch(titleUsedForSearch, searchResults);
-          if (bestMatch) {
-            console.log(`Found match using synonym: "${titleUsedForSearch}"`);
-          }
-        }
-      }
-
-      // Step 2: If still no match, try keyword search with main title
-      if (!bestMatch) {
-        console.log(`No match with title${titleEnglish && titleEnglish !== mangaTitle ? ', English title' : ''}${titleSynonyms && titleSynonyms.length > 0 ? ', or synonym' : ''}, trying keyword search...`);
-        searchResults = await trySearch(mangaTitle, true);
-        titleUsedForSearch = mangaTitle; // Revenir au titre principal pour le matching
-
-        if (searchResults.length > 0) {
-          bestMatch = this.findBestMatch(titleUsedForSearch, searchResults);
-        }
-      }
-
-      // Step 3: If still no match, give up
-      if (!bestMatch) {
-        // Aucune recherche n'a abouti ET au moins une a échoué : c'est une panne,
-        // pas une absence. Le contrat impose de le dire.
-        if (lastSearchError) throw lastSearchError;
-        console.log(`No suitable match found for "${mangaTitle}" on AsuraComic`);
+      const titles = [mangaTitle, titleEnglish, ...(titleSynonyms ?? [])].filter(
+        (title): title is string => !!title
+      );
+      const match = this.findSeries(await this.getCatalogue(), titles, identity);
+      if (!match) {
+        console.log(`Asura: "${mangaTitle}"${malId ? ` (MAL ID: ${malId})` : ""} is not listed`);
         return [];
       }
 
-      console.log(`Best match: ${bestMatch.title} - ${bestMatch.url}`);
-
-      // Step 4: Get chapters from the manga page
-      return await this.getChapters(bestMatch.url);
+      console.log(`Asura: "${mangaTitle}" → ${match.title} - ${match.url}`);
+      return await this.getChapters(match.url);
     } catch (error) {
       console.error("Error scraping AsuraComic:", error);
       throw error;
     }
   }
 
-  /**
-   * Search for manga on AsuraComic
-   */
-  private async searchManga(title: string, tryKeywords: boolean = false): Promise<AsuraSearchResult[]> {
-    try {
-      // Essayer d'abord avec le titre original
-      const searchQuery = title.trim();
-      const searchUrl = `${this.baseUrl}/browse?search=${encodeURIComponent(
-        searchQuery
-      )}`;
-
-      console.log(`Searching: ${searchUrl}`);
-
-      const response = await fetch(searchUrl, {
-        signal: scraperSignal(),
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          Accept:
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-US,en;q=0.5",
-          Connection: "keep-alive",
-        },
-      });
-
-      if (!response.ok) {
-        throw new Error(`Search failed with status: ${response.status}`);
-      }
-
-      const html = await response.text();
-      let results = this.parseSearchResults(html);
-
-      // Si aucun résultat ET que tryKeywords est activé, essayer avec les mots-clés significatifs
-      if (results.length === 0 && tryKeywords) {
-        const keywords = this.getLongestWord(title);
-        if (keywords && keywords !== title.trim()) {
-          console.log(`No results with full title, trying keywords: "${keywords}"`);
-
-          const retryUrl = `${this.baseUrl}/browse?search=${encodeURIComponent(
-            keywords
-          )}`;
-          const retryResponse = await fetch(retryUrl, {
-            signal: scraperSignal(),
-            headers: {
-              "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-              Accept:
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-              "Accept-Language": "en-US,en;q=0.5",
-              Connection: "keep-alive",
-            },
-          });
-
-          if (retryResponse.ok) {
-            const retryHtml = await retryResponse.text();
-            results = this.parseSearchResults(retryHtml);
-          }
-        }
-      }
-
-      // Si toujours aucun résultat ET que tryKeywords est activé, essayer avec juste le mot le plus long
-      if (results.length === 0 && tryKeywords) {
-        const words = title
-          .toLowerCase()
-          .replace(/[^\w\s]/g, ' ')
-          .split(/\s+/)
-          .filter(w => w.length > 4);
-
-        if (words.length > 0) {
-          const longestSingleWord = words.reduce((longest, current) =>
-            current.length > longest.length ? current : longest
-          );
-
-          console.log(`Still no results, trying single word: "${longestSingleWord}"`);
-
-          const singleWordUrl = `${this.baseUrl}/browse?search=${encodeURIComponent(
-            longestSingleWord
-          )}`;
-          const singleWordResponse = await fetch(singleWordUrl, {
-            signal: scraperSignal(),
-            headers: {
-              "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-              Accept:
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-              "Accept-Language": "en-US,en;q=0.5",
-              Connection: "keep-alive",
-            },
-          });
-
-          if (singleWordResponse.ok) {
-            const singleWordHtml = await singleWordResponse.text();
-            results = this.parseSearchResults(singleWordHtml);
-          }
-        }
-      }
-
-      return results;
-    } catch (error) {
-      console.error("Error searching AsuraComic:", error);
-      throw error;
+  /** Liste complète des séries, partagée entre les appels. Un échec n'est pas retenu. */
+  private getCatalogue(): Promise<AsuraSeries[]> {
+    if (this.catalogue && Date.now() - this.catalogue.readAt < CATALOGUE_TTL_MS) {
+      return this.catalogue.series;
     }
+    const current = { series: this.readCatalogue(), readAt: Date.now() };
+    this.catalogue = current;
+    current.series.catch(() => {
+      if (this.catalogue === current) this.catalogue = null;
+    });
+    return current.series;
+  }
+
+  private async readCatalogue(): Promise<AsuraSeries[]> {
+    const first = await this.readCataloguePage(1);
+    const bySlug = new Map(first.series.map((series) => [series.slug, series]));
+
+    let next = 2;
+    const worker = async () => {
+      while (next <= first.totalPages) {
+        for (const series of (await this.readCataloguePage(next++)).series) {
+          bySlug.set(series.slug, series);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: CATALOGUE_CONCURRENCY }, worker));
+
+    // La liste est triée par dernière mise à jour : une parution pendant la lecture peut
+    // faire glisser une série d'une page à l'autre. Elle sera vue au run suivant.
+    if (bySlug.size < first.totalCount) {
+      console.warn(`⚠️ Asura: ${bySlug.size} series read out of ${first.totalCount}`);
+    }
+    console.log(`Asura: ${bySlug.size} series listed`);
+    return [...bySlug.values()];
+  }
+
+  private async readCataloguePage(
+    page: number
+  ): Promise<{ series: AsuraSeries[]; totalPages: number; totalCount: number }> {
+    const response = await fetch(`${this.baseUrl}/browse?page=${page}`, {
+      signal: scraperSignal(),
+      headers: HEADERS,
+    });
+    if (!response.ok) {
+      throw new Error(`Series list failed with status: ${response.status}`);
+    }
+
+    const island = this.findIsland(
+      cheerio.load(await response.text()),
+      (props) => Array.isArray(props.initialSeries)
+    );
+    const totalPages = Number(island?.initialTotalPages);
+    // Une page sans série lisible est un changement du site, pas une série absente.
+    if (!island || !(island.initialSeries as unknown[]).length || !(totalPages >= 1)) {
+      throw new Error(`Series list unreadable on page ${page}`);
+    }
+    return {
+      series: (island.initialSeries as unknown[]).flatMap((entry) => this.toSeries(entry) ?? []),
+      totalPages,
+      totalCount: Number(island.totalCount) || 0,
+    };
+  }
+
+  private toSeries(entry: unknown): AsuraSeries | null {
+    if (!isRecord(entry)) return null;
+    const { slug, title, public_url: path } = entry;
+    if (typeof slug !== "string" || typeof title !== "string" || typeof path !== "string") return null;
+    const strings = (value: unknown[]) =>
+      value.filter((v): v is string => typeof v === "string" && /[\p{L}\p{N}]/u.test(v));
+    // Certaines pages rangent tous leurs titres dans un seul, séparés par « • ».
+    const titles = strings([title, ...(Array.isArray(entry.alt_titles) ? entry.alt_titles : [])])
+      .flatMap((t) => t.split("•"));
+    return {
+      slug,
+      title,
+      url: new URL(path, this.baseUrl).href,
+      titleKey: titleKey(title),
+      keys: new Set(titles.map(titleKey)),
+      hasKoreanTitle: titles.some((t) => HANGUL.test(t)),
+      authors: strings([entry.author, entry.artist]).filter((name) => name !== "undefined"),
+    };
   }
 
   /**
-   * Parse search results HTML
+   * La série cherchée, ou `null` dans le doute : mieux vaut aucun chapitre que ceux d'une autre.
+   *
+   * ⚠️ Un auteur différent ne prouve rien ici : Asura transcrit les noms à sa façon (« Black
+   * Ajin » pour « Heuk Ain ») et affiche souvent le studio. Un auteur commun, lui, confirme.
    */
-  private parseSearchResults(html: string): AsuraSearchResult[] {
-    const $ = cheerio.load(html);
-    const results: AsuraSearchResult[] = [];
+  private findSeries(
+    catalogue: AsuraSeries[],
+    titles: string[],
+    identity?: SeriesIdentity
+  ): AsuraSeries | null {
+    const wordCount = (title: string) => title.trim().split(/\s+/).length;
+    const native = identity?.nativeTitle?.trim() || null;
+    const nativeKey = native ? titleKey(native) : "";
+    const distinctiveNative =
+      wordCount(native ?? "") > 1 || nativeKey.length >= DISTINCTIVE_NATIVE_LETTERS;
+    const known = new Set([...titles.map(titleKey), nativeKey].filter(Boolean));
 
-    try {
-      console.log(`[DEBUG] HTML length: ${html.length} chars`);
-      
-      // Essayer plusieurs sélecteurs
-      const selectors = [
-        '.grid.grid-cols-2',
-        '.grid',
-        '[class*="grid"]',
-        'div[class*="grid"]'
-      ];
+    const loose = new Set(titles.map(withoutSmallWords).filter(Boolean));
 
-      let gridContainer = null;
-      let usedSelector = '';
+    let best: { series: AsuraSeries; rank: number } | null = null;
+    for (const series of catalogue) {
+      const sameTitle = known.has(series.titleKey);
+      const others = MIXED_UP_PAGES.has(series.slug) ? new Set<string>() : series.keys;
+      const sameNative = nativeKey !== "" && others.has(nativeKey);
+      const distinctiveTitle = wordCount(series.title) >= DISTINCTIVE_TITLE_WORDS;
+      const almostSameTitle =
+        distinctiveTitle && !series.hasKoreanTitle && loose.has(withoutSmallWords(series.title));
+      if (!sameTitle && !almostSameTitle && ![...known].some((key) => others.has(key))) continue;
 
-      for (const selector of selectors) {
-        const container = $(selector);
-        if (container.length > 0) {
-          gridContainer = container;
-          usedSelector = selector;
-          console.log(`[DEBUG] Found container with selector: "${selector}"`);
-          break;
-        }
+      const sameAuthor = sharesAuthor(identity?.authors ?? [], series.authors) === true;
+      let rank = 0;
+      if (sameTitle && (sameNative || sameAuthor || distinctiveTitle)) {
+        rank = 3;
+      } else if (sameAuthor || (sameNative && distinctiveNative)) {
+        rank = 2;
+      } else if (almostSameTitle || (sameTitle && !series.hasKoreanTitle)) {
+        // Rien ne confirme : accepté si aucun titre coréen ne le contredit.
+        rank = 1;
       }
-
-      if (!gridContainer || gridContainer.length === 0) {
-        console.warn("[DEBUG] No grid container found, trying all links...");
-        gridContainer = $('body');
-        usedSelector = 'body (fallback)';
-      }
-
-      // Compter tous les liens
-      const allLinks = gridContainer.find('a[href*="comics/"]');
-      console.log(`[DEBUG] Found ${allLinks.length} links containing "comics/" in ${usedSelector}`);
-
-      // Chercher les liens uniquement dans ce conteneur
-      allLinks.each((index, element) => {
-        const $el = $(element);
-        const href = $el.attr("href");
-
-        if (!href || !href.includes("comics/")) return;
-
-        // Exclure les liens vers les chapitres
-        if (href.includes('/chapter/')) {
-          console.log(`[DEBUG] Skipping chapter link: ${href}`);
-          return;
-        }
-
-        const fullUrl = href.startsWith("http")
-          ? href
-          : href.startsWith("/")
-          ? `${this.baseUrl}${href}`
-          : `${this.baseUrl}/${href}`;
-
-        // Obtenir le titre avec plusieurs méthodes
-        let title = $el.attr("title") ||
-                    $el.find("span.block.font-bold").text().trim() || // <-- ici
-                    $el.find("img").attr("alt") ||
-                    $el.find("img").attr("title") ||
-                    $el.text().trim();
-
-        if (title) {
-          title = title.trim().replace(/\s+/g, ' ');
-        }
-
-        if (title && title.length > 0 && title.length < 200) {
-          results.push({
-            title: title,
-            url: fullUrl,
-          });
-          if (index < 3) {
-            console.log(`[DEBUG] Found result #${index + 1}: "${title}"`);
-          }
-        }
-      });
-
-      // Remove duplicates
-      const uniqueResults = results.filter(
-        (result, index, self) =>
-          index === self.findIndex((r) => r.url === result.url)
-      );
-
-      console.log(`Found ${uniqueResults.length} unique search results`);
-      
-      // Afficher les premiers résultats
-      if (uniqueResults.length > 0 && uniqueResults.length <= 3) {
-        uniqueResults.forEach((r, i) => {
-          console.log(`  ${i + 1}. ${r.title}`);
-        });
-      }
-
-      return uniqueResults.slice(0, 10); // Augmenter à 10 pour plus de chances
-    } catch (error) {
-      console.error("Error parsing search results:", error);
-      throw error;
+      if (rank > (best?.rank ?? 0)) best = { series, rank };
     }
+    return best?.series ?? null;
   }
 
   /**
@@ -360,14 +268,7 @@ export class AsuraComicScraper {
 
       const response = await fetch(mangaUrl, {
         signal: scraperSignal(),
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          Accept:
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-US,en;q=0.5",
-          Connection: "keep-alive",
-        },
+        headers: HEADERS,
       });
 
       if (!response.ok) {
@@ -382,22 +283,29 @@ export class AsuraComicScraper {
     }
   }
 
-  /** Props de l'îlot Astro qui alimente la liste des chapitres, ou `null` s'il est illisible. */
-  private chapterIsland(
-    $: ReturnType<typeof cheerio.load>
-  ): { chapters: unknown[]; totalChapters?: unknown } | null {
+  /** Props du premier îlot Astro qui convient, ou `null`. */
+  private findIsland(
+    $: ReturnType<typeof cheerio.load>,
+    accept: (props: Record<string, unknown>) => boolean
+  ): Record<string, unknown> | null {
     for (const element of $("astro-island[props]").toArray()) {
       try {
         // Cheerio décode déjà les entités de l'attribut (`&quot;` → `"`).
-        const island = unwrapAstroProps(JSON.parse($(element).attr("props") || ""));
-        if (isRecord(island) && Array.isArray(island.chapters)) {
-          return { chapters: island.chapters, totalChapters: island.totalChapters };
-        }
+        const props = unwrapAstroProps(JSON.parse($(element).attr("props") || ""));
+        if (isRecord(props) && accept(props)) return props;
       } catch {
         continue;
       }
     }
     return null;
+  }
+
+  /** Props de l'îlot Astro qui alimente la liste des chapitres, ou `null` s'il est illisible. */
+  private chapterIsland(
+    $: ReturnType<typeof cheerio.load>
+  ): { chapters: unknown[]; totalChapters?: unknown } | null {
+    const props = this.findIsland($, ({ chapters }) => Array.isArray(chapters));
+    return props && { chapters: props.chapters as unknown[], totalChapters: props.totalChapters };
   }
 
   /**
@@ -566,385 +474,6 @@ export class AsuraComicScraper {
       console.error("Error parsing chapters:", error);
       throw error;
     }
-  }
-
-  /**
-   * Find the best matching manga from search results
-   */
-  private findBestMatch(
-    searchTitle: string,
-    results: AsuraSearchResult[]
-  ): AsuraSearchResult | null {
-    if (results.length === 0) return null;
-
-    const normalizedSearchTitle = this.cleanTitleForSearch(searchTitle);
-
-    // Définir les mots à ignorer pour le scoring
-    const commonWords = new Set([
-      'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
-      'of', 'with', 'by', 'from', 'as', 'is', 'was', 'are', 'were', 'be',
-      'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did', 'will',
-      'would', 'should', 'could', 'may', 'might', 'must', 'can'
-    ]);
-
-    // Extraire les mots significatifs du titre de recherche
-    const searchWords = normalizedSearchTitle
-      .split(" ")
-      .filter((w) => w.length > 2 && !commonWords.has(w));
-
-    // 🎯 SINGLE WORD TITLE: Require exact match
-    // If the search title is a single word (after normalization), only accept exact matches
-    const isSingleWordTitle = searchWords.length === 1;
-    if (isSingleWordTitle) {
-      const singleWord = searchWords[0];
-      console.log(`🎯 Single word title detected: "${singleWord}" - requiring perfect match (title must be ONLY that word)`);
-      
-      const exactMatch = results.find((result) => {
-        const normalizedResultTitle = this.cleanTitleForSearch(result.title);
-        const resultWords = normalizedResultTitle.split(" ").filter((w) => w.length > 2 && !commonWords.has(w));
-        
-        // The result must contain ONLY the single word, no other significant words
-        return resultWords.length === 1 && resultWords[0] === singleWord;
-      });
-      
-      if (exactMatch) {
-        console.log(`✅ Found perfect match: "${exactMatch.title}"`);
-        return exactMatch;
-      } else {
-        console.log(`❌ No perfect match found for single word title "${singleWord}" (titles with additional words were rejected)`);
-        return null;
-      }
-    }
-
-    // Calculate similarity scores
-    const scoredResults = results.map((result) => {
-      const normalizedResultTitle = this.cleanTitleForSearch(result.title);
-      const resultWords = normalizedResultTitle
-        .split(" ")
-        .filter((w) => w.length > 2 && !commonWords.has(w));
-
-      // 1. Score de correspondance exacte des mots (très important)
-      const exactMatches = searchWords.filter((word) =>
-        resultWords.includes(word)
-      );
-      const exactMatchScore = exactMatches.length / Math.max(searchWords.length, 1);
-
-      // 2. Score de correspondance partielle/similaire des mots
-      const similarMatches = searchWords.filter((word) =>
-        resultWords.some((rw) => {
-          if ((rw.includes(word) && word.length > 3) || (word.includes(rw) && rw.length > 3)) {
-            return true;
-          }
-          const minLen = Math.min(word.length, rw.length);
-          if (minLen >= 4) {
-            const commonPrefix = this.getCommonPrefix(word, rw);
-            if (commonPrefix.length >= 4) return true;
-          }
-          return false;
-        })
-      );
-      const similarMatchScore = similarMatches.length / Math.max(searchWords.length, 1);
-
-      // 3. Score basé sur les mots uniques et longs (plus discriminants)
-      const longWords = searchWords.filter((w) => w.length > 5);
-      const longWordMatches = longWords.filter((word) =>
-        resultWords.some((rw) => {
-          if (rw.includes(word) || word.includes(rw)) return true;
-          const commonPrefix = this.getCommonPrefix(word, rw);
-          return commonPrefix.length >= Math.min(5, Math.min(word.length, rw.length) - 1);
-        })
-      );
-      const longWordScore = longWords.length > 0 
-        ? longWordMatches.length / longWords.length 
-        : 0;
-
-      // 4. Bonus pour les mots vraiment uniques/rares (longueur > 7)
-      const uniqueWords = searchWords.filter((w) => w.length > 7);
-      const uniqueWordMatches = uniqueWords.filter((word) =>
-        resultWords.some((rw) => rw.includes(word) || word.includes(rw))
-      );
-      const uniqueWordScore = uniqueWords.length > 0
-        ? uniqueWordMatches.length / uniqueWords.length
-        : 0;
-
-      // 5. Score de correspondance totale : combien de mots de la recherche sont trouvés ?
-      // Compte exactes + similaires pour avoir le ratio total
-      const allMatchedWords = new Set([...exactMatches, ...similarMatches]);
-      const totalMatchRatio = allMatchedWords.size / Math.max(searchWords.length, 1);
-
-      // ⚠️ CRITÈRE CRITIQUE : Vérifier que TOUS les mots du titre recherché sont présents
-      // Si un mot manque complètement, ce n'est probablement pas le bon manga
-      const missingSearchWords = searchWords.filter((word) =>
-        !resultWords.some((rw) => {
-          // Correspondance exacte
-          if (rw === word || word === rw) return true;
-          // Inclusion (si le mot est assez long)
-          if ((rw.includes(word) && word.length > 3) || (word.includes(rw) && rw.length > 3)) return true;
-          // Préfixe commun significatif
-          const commonPrefix = this.getCommonPrefix(word, rw);
-          return commonPrefix.length >= Math.min(4, Math.min(word.length, rw.length) * 0.7);
-        })
-      );
-
-      // Si des mots essentiels manquent, appliquer une pénalité SÉVÈRE
-      const missingWordsRatio = missingSearchWords.length / Math.max(searchWords.length, 1);
-      const missingWordsPenalty = missingWordsRatio > 0 ? missingWordsRatio * 0.8 : 0;
-
-      // 6. Pénalité si le résultat contient trop de mots non pertinents
-      const unmatchedResultWords = resultWords.filter((word) =>
-        !searchWords.some((sw) => {
-          if (sw === word || word.includes(sw) || sw.includes(word)) return true;
-          const commonPrefix = this.getCommonPrefix(word, sw);
-          return commonPrefix.length >= 4;
-        })
-      );
-      const penaltyScore = unmatchedResultWords.length / Math.max(resultWords.length, 1);
-
-      // PÉNALITÉ SPÉCIALE : Mots supplémentaires LONGS et SIGNIFICATIFS
-      // Ex: "Solo Leveling" vs "Solo Leveling: Ragnarok"
-      // "Ragnarok" est un mot long (8 lettres) qui n'est PAS dans la recherche
-      // → Probablement une série différente (suite, spin-off, etc.)
-      const significantExtraWords = unmatchedResultWords.filter((word) => word.length > 6);
-      const extraWordsPenalty = significantExtraWords.length > 0 
-        ? (significantExtraWords.length / Math.max(resultWords.length, 1)) * 1.2 
-        : 0;
-
-      // 7. Bonus pour l'ordre des mots (si les mots apparaissent dans le même ordre)
-      let orderBonus = 0;
-      let lastFoundIndex = -1;
-      let wordsInOrder = 0;
-      
-      for (const searchWord of searchWords) {
-        const foundIndex = resultWords.findIndex((rw) => 
-          rw === searchWord || 
-          rw.includes(searchWord) || 
-          searchWord.includes(rw)
-        );
-        
-        if (foundIndex > lastFoundIndex) {
-          wordsInOrder++;
-          lastFoundIndex = foundIndex;
-        }
-      }
-      
-      if (searchWords.length > 1) {
-        orderBonus = wordsInOrder / searchWords.length;
-      }
-
-      // Score combiné avec pondération améliorée
-      const combinedScore = 
-        exactMatchScore * 0.30 +        // Correspondance exacte (très important)
-        totalMatchRatio * 0.25 +        // Ratio total de mots matchés
-        longWordScore * 0.15 +          // Mots longs (discriminants)
-        similarMatchScore * 0.10 +      // Correspondance similaire
-        uniqueWordScore * 0.10 +        // Mots uniques
-        orderBonus * 0.10 -             // Bonus ordre des mots
-        (penaltyScore * 0.15) -         // Pénalité pour mots non pertinents
-        (missingWordsPenalty * 0.60) -  // 🔥 PÉNALITÉ MAJEURE pour mots manquants
-        (extraWordsPenalty * 0.50);     // 🚫 PÉNALITÉ pour mots supplémentaires significatifs
-
-      return {
-        ...result,
-        score: combinedScore,
-        debug: {
-          exactMatches: exactMatches.join(', '),
-          similarMatches: similarMatches.join(', '),
-          unmatchedWords: unmatchedResultWords.join(', '),
-          missingWords: missingSearchWords.join(', '),
-          significantExtraWords: significantExtraWords.join(', '),
-          exactMatchScore,
-          similarMatchScore,
-          longWordScore,
-          uniqueWordScore,
-          totalMatchRatio,
-          penaltyScore,
-          missingWordsPenalty,
-          extraWordsPenalty,
-          orderBonus,
-        }
-      };
-    });
-
-    // Sort by score (highest first)
-    scoredResults.sort((a, b) => b.score - a.score);
-
-    // Afficher les 3 meilleurs résultats pour debug
-    console.log('\n=== Search Results ===');
-    console.log(`Search: "${searchTitle}"`);
-    console.log(`Normalized: "${normalizedSearchTitle}"`);
-    console.log(`Keywords: [${searchWords.join(', ')}]\n`);
-    
-    scoredResults.slice(0, 3).forEach((result, index) => {
-      console.log(`${index + 1}. "${result.title}" - Score: ${result.score.toFixed(3)}`);
-      console.log(`   Exact: [${result.debug.exactMatches || 'none'}]`);
-      console.log(`   Similar: [${result.debug.similarMatches || 'none'}]`);
-      console.log(`   ⚠️ Missing: [${result.debug.missingWords || 'none'}]`);
-      console.log(`   🚫 Extra (>6 chars): [${result.debug.significantExtraWords || 'none'}]`);
-      console.log(`   Unmatched: [${result.debug.unmatchedWords || 'none'}]`);
-      console.log(`   Scores: exact=${result.debug.exactMatchScore.toFixed(2)}, total=${result.debug.totalMatchRatio.toFixed(2)}, missing=${result.debug.missingWordsPenalty.toFixed(2)}, extra=${result.debug.extraWordsPenalty.toFixed(2)}, long=${result.debug.longWordScore.toFixed(2)}, order=${result.debug.orderBonus.toFixed(2)}`);
-    });
-    console.log('==================\n');
-
-    // Si le score est trop faible, c'est probablement un mauvais match
-    const MIN_CONFIDENCE_SCORE = 0.3;
-    
-    if (scoredResults[0].score < MIN_CONFIDENCE_SCORE) {
-      console.warn(`⚠️  Best match score too low: ${scoredResults[0].score.toFixed(3)} < ${MIN_CONFIDENCE_SCORE}`);
-      console.warn(`   Rejecting "${scoredResults[0].title}" - likely not a match`);
-      return null;
-    }
-
-    // 🚫 REJET STRICT : Si des mots supplémentaires significatifs sont détectés
-    // Ex: "Solo Leveling" vs "Solo Leveling: Ragnarok"
-    // → "Ragnarok" est un mot supplémentaire long → probablement une autre série
-    const bestMatch = scoredResults[0];
-    
-    // Récupérer le nombre de mots originaux pour la comparaison
-    const originalSearchWordCount = normalizedSearchTitle.split(" ").filter((w) => w.length > 0).length;
-    
-    if (bestMatch.debug.significantExtraWords && 
-        bestMatch.debug.significantExtraWords.length > 0 &&
-        originalSearchWordCount <= 2) {  // Seulement pour les titres courts (≤3 mots au total)
-      console.warn(`🚫 REJECTED: "${bestMatch.title}"`);
-      console.warn(`   Reason: Contains significant extra words not in search query`);
-      console.warn(`   Search: "${searchTitle}" (${originalSearchWordCount} words)`);
-      console.warn(`   Significant keywords found: [${searchWords.join(', ')}] (${searchWords.length} significant)`);
-      console.warn(`   Extra: [${bestMatch.debug.significantExtraWords}]`);
-      console.warn(`   This likely indicates a different series (sequel, spin-off, etc.)`);
-      return null;
-    }
-
-    // Avertissement si le score est entre 0.30 et 0.50
-    if (scoredResults[0].score < 0.50) {
-      console.warn(`⚠️  Low confidence match (score: ${scoredResults[0].score.toFixed(3)}). Manual verification recommended.`);
-    }
-
-    return scoredResults[0];
-  }
-
-  /**
-   * Récupère les mots les plus significatifs d'un titre pour la recherche
-   * Retourne les 2-3 mots les plus longs et significatifs
-   * Ignore les mots courants comme "the", "a", "an", etc.
-   * Enlève les apostrophes et le contenu après (ex: "swordmaster's" -> "swordmaster")
-   */
-  private getLongestWord(title: string): string {
-    // Mots à ignorer (articles, prépositions courantes, etc.)
-    const stopWords = new Set([
-      'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
-      'of', 'with', 'by', 'from', 'as', 'is', 'was', 'are', 'were', 'be',
-      'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did'
-    ]);
-
-    // Extraire les mots et nettoyer
-    const words = title
-      .toLowerCase()
-      .replace(/[^\w\s']/g, ' ') // Remplacer les caractères spéciaux par des espaces
-      .split(/\s+/)
-      .map(word => {
-        // Enlever l'apostrophe et tout ce qui suit (ex: "swordmaster's" -> "swordmaster")
-        const apostropheIndex = word.indexOf("'");
-        if (apostropheIndex > 0) {
-          return word.substring(0, apostropheIndex);
-        }
-        return word;
-      })
-      .filter(word => word.length > 3 && !stopWords.has(word)); // Minimum 4 caractères
-
-    if (words.length === 0) return title.trim();
-
-    // Trier les mots par longueur (décroissant) et prendre les 2-3 premiers
-    const sortedWords = [...words].sort((a, b) => b.length - a.length);
-    
-    // Prendre jusqu'à 3 mots les plus longs, ou tous si moins de 3
-    const topWords = sortedWords.slice(0, Math.min(3, sortedWords.length));
-    
-    // Retourner les mots séparés par des espaces
-    return topWords.join(' ');
-  }
-
-  /**
-   * Clean title for comparison
-   * Normalise les titres pour la comparaison en enlevant les apostrophes et le contenu après
-   */
-  private cleanTitleForSearch(title: string): string {
-    return (
-      title
-        .toLowerCase()
-        // Remplacer les différents types d'apostrophes par une apostrophe standard
-        .replace(/[''`]/g, "'")
-        // Supprimer l'apostrophe et tout ce qui suit jusqu'à l'espace suivant
-        // "swordmaster's son" -> "swordmaster son", "academy's" -> "academy"
-        .replace(/'\w*/g, "")
-        // Remplacer les tirets et underscores par des espaces
-        .replace(/[-_]/g, " ")
-        // Supprimer les articles "the" au début
-        .replace(/^the\s+/i, "")
-        // Supprimer les caractères spéciaux
-        .replace(/[^\w\s]/g, "")
-        // Normaliser les espaces multiples
-        .replace(/\s+/g, " ")
-        .trim()
-    );
-  }
-
-  /**
-   * Get the common prefix between two strings
-   * Returns the longest common prefix
-   */
-  private getCommonPrefix(str1: string, str2: string): string {
-    let i = 0;
-    const minLength = Math.min(str1.length, str2.length);
-    
-    while (i < minLength && str1[i] === str2[i]) {
-      i++;
-    }
-    
-    return str1.substring(0, i);
-  }
-
-  /**
-   * Calculate similarity between two strings
-   */
-  private calculateSimilarity(str1: string, str2: string): number {
-    const longer = str1.length > str2.length ? str1 : str2;
-    const shorter = str1.length > str2.length ? str2 : str1;
-
-    if (longer.length === 0) return 1.0;
-
-    const editDistance = this.levenshteinDistance(longer, shorter);
-    return (longer.length - editDistance) / longer.length;
-  }
-
-  /**
-   * Calculate Levenshtein distance
-   */
-  private levenshteinDistance(str1: string, str2: string): number {
-    const matrix = [];
-
-    for (let i = 0; i <= str2.length; i++) {
-      matrix[i] = [i];
-    }
-
-    for (let j = 0; j <= str1.length; j++) {
-      matrix[0][j] = j;
-    }
-
-    for (let i = 1; i <= str2.length; i++) {
-      for (let j = 1; j <= str1.length; j++) {
-        if (str2.charAt(i - 1) === str1.charAt(j - 1)) {
-          matrix[i][j] = matrix[i - 1][j - 1];
-        } else {
-          matrix[i][j] = Math.min(
-            matrix[i - 1][j - 1] + 1,
-            matrix[i][j - 1] + 1,
-            matrix[i - 1][j] + 1
-          );
-        }
-      }
-    }
-
-    return matrix[str2.length][str1.length];
   }
 
   /**

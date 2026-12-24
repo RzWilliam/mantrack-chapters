@@ -52,7 +52,7 @@ src/
 ├── scrapers/
 │   ├── types.ts              the `MangaScraper` interface — a provider's contract
 │   ├── scraperManager.ts     orchestrator: selection, parallelism, enable/disable
-│   ├── asuraComicScraper.ts
+│   ├── asuraComicScraper.ts  finds a series in Asura's full list, not through its search
 │   ├── mangadexScraper.ts
 │   ├── mangaParkScraper.ts
 │   ├── mangaPillScraper.ts

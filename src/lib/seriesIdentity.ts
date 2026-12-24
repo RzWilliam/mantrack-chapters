@@ -23,7 +23,7 @@ function lettersOf(text: string): string {
  * Titre comparable, sans ce qui est entre parenthèses ou chevrons : lecture (« 干物妹〈ひもうと〉 »)
  * ou précision du site (« 二度目の人生を異世界で (Manga) »).
  */
-function titleKey(title: string): string {
+export function titleKey(title: string): string {
   const bare = title.normalize("NFKC").replace(/\([^)]*\)|〈[^〉]*〉|《[^》]*》|【[^】]*】|\[[^\]]*\]/g, "");
   return lettersOf(bare) || lettersOf(title);
 }

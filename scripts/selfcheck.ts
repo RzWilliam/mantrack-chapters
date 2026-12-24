@@ -1112,6 +1112,110 @@ async function main(): Promise<void> {
     }
   }
 
+  console.log("\n— Asura : la série vient de sa liste complète, jamais d'un titre ressemblant");
+  {
+    const { AsuraComicScraper } = await import("../src/scrapers/asuraComicScraper");
+    type Listed = { slug: string; title: string; alt_titles?: string[]; author?: string; artist?: string };
+    // Même encodage que le site : [0, valeur] ou [1, [éléments]].
+    const wrap = (value: unknown): unknown =>
+      Array.isArray(value) ? [1, value.map(wrap)]
+        : value !== null && typeof value === "object"
+          ? [0, Object.fromEntries(Object.entries(value).map(([k, v]) => [k, wrap(v)]))]
+          : [0, value];
+    const island = (props: Record<string, unknown>) => {
+      const encoded = Object.fromEntries(Object.entries(props).map(([k, v]) => [k, wrap(v)]));
+      return `<astro-island props="${JSON.stringify(encoded).replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"></astro-island>`;
+    };
+    const listed: Listed[][] = [
+      [
+        { slug: "pick-me-up-infinite-gacha", title: "Pick Me Up, Infinite Gacha", alt_titles: ["픽 미 업!", "Pick Me Up!"], author: "Hermod", artist: "REDICE Studio" },
+        { slug: "sss-class-gacha-hunter", title: "SSS-Class Gacha Hunter", alt_titles: ["SSS급 죽어야 사는 헌터", "SSS-Class Revival Hunter"], author: "Shin Noah", artist: "FANSIA" },
+        { slug: "mr-devourer-please-act-like-a-final-boss", title: "Mr Devourer, Please Act Like a Final Boss", alt_titles: ["보스 몹답게 행동하세요, 스왈로우 씨"], author: "LelTree" },
+        { slug: "raising-villains-the-right-way", title: "Raising Villains the Right Way", alt_titles: ["악당들의 후원자가 되었다"], author: "Bomhan Bangul" },
+      ],
+      [
+        { slug: "sss-class-suicide-hunter", title: "SSS-Class Suicide Hunter", alt_titles: ["SSS급 죽어야 사는 헌터"], author: "Shin Noah,신노아", artist: "Mintaka Kim" },
+        { slug: "starting-today-im-a-player", title: "Starting Today, I’m a Player", alt_titles: ["오늘부터 플레이어 (Novel)"], author: "Gavinge" },
+        { slug: "helmut-the-forsaken-child", title: "Helmut: The Forsaken Child", alt_titles: ["Helmut (Honyo)", "헬무트"], author: "Honyo" },
+        { slug: "demon-king", title: "Demon King", alt_titles: ["마제", "Majeh"], author: "Ra In-Soo", artist: "undefined" },
+        { slug: "necromancer-academys-genius-summoner", title: "Necromancer Academy's Genius Summoner", author: "undefined" },
+        { slug: "existence", title: "Existence", alt_titles: ["Existence存在"], author: "Kurashina Ryou" },
+        { slug: "leveling-with-the-gods", title: "Level Up with the Gods", author: "Black Ajin" },
+        { slug: "the-great-mage-returns-after-4000-years", title: "The Great Mage Returns After 4000 Years", alt_titles: ["4000년 만에 귀환한 대마도사"], author: "Barnicle" },
+      ],
+    ];
+    let reads: string[] = [];
+    let broken: "" | "status" | "markup" = "";
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      reads.push(url.pathname + url.search);
+      if (url.pathname === "/browse") {
+        if (broken === "status") return new Response("", { status: 403 });
+        if (broken === "markup") return new Response("<p>nouvelle page</p>");
+        const series = listed[Number(url.searchParams.get("page")) - 1];
+        return new Response(island({
+          initialSeries: series.map((s) => ({ ...s, public_url: `/comics/${s.slug}-6e0e08db` })),
+          initialTotalPages: listed.length,
+          totalCount: listed.flat().length,
+        }));
+      }
+      return new Response(
+        island({ chapters: [{ number: 1, is_premium: false }, { number: 2, is_premium: true }], totalChapters: 2 }) +
+          `<div class="divide-y"><a href="${url.pathname}/chapter/2">2</a><a href="${url.pathname}/chapter/1">1</a></div>`
+      );
+    }) as typeof fetch;
+
+    const asura = new AsuraComicScraper();
+    const find = async (title: string, native: string, authors: string[] = [], synonyms: string[] = []) => {
+      const chapters = await asura.scrapeChapters(title, undefined, synonyms, undefined, undefined, { nativeTitle: native, authors });
+      return chapters[0]?.link.match(/comics\/(.+)-6e0e08db/)?.[1] ?? null;
+    };
+    try {
+      const chapters = await asura.scrapeChapters("Pick Me Up", 154587, ["Pick Me Up!", "Infinite Gacha"], undefined, undefined,
+        { nativeTitle: "픽 미 업!", authors: ["Wasakbasak", "Hermod"] });
+      check("🔴 Pick Me Up est trouvée (« me » et « up » étaient jetés, « pick » seul ne suffisait plus)",
+        chapters.length === 1 && chapters[0].link.includes("pick-me-up-infinite-gacha"), chapters);
+      check("le chapitre payant reste écarté", chapters.every((c) => c.chapter_number !== 2), chapters);
+      check("la liste est lue en entier", reads.filter((r) => r.startsWith("/browse")).length === listed.length, reads);
+      reads = [];
+      check("titre coréen identique : trouvée malgré un autre titre anglais et un auteur transcrit autrement",
+        (await find("The Archmage Returns After 4000 Years", "4000년 만에 귀환한 대마도사", ["Nakhasan"])) === "the-great-mage-returns-after-4000-years");
+      check("🔴 la liste n'est pas relue pour chaque série", reads.length === 1 && !reads[0].startsWith("/browse"), reads);
+      check("🔴 SSS-Class Revival Hunter : la page qui porte son titre, pas « Gacha Hunter » aux titres mélangés",
+        (await find("SSS-Class Revival Hunter", "SSS급 죽어야 사는 헌터", ["Bill K", "Sinnoa"], ["SSS-Class Suicide Hunter"])) === "sss-class-suicide-hunter");
+      check("… et « Gacha Hunter » revient à sa série, reconnue au titre affiché",
+        (await find("The SSS-Rank Hunter's Lucky Draw", "뽑기로 강해진 SSS급 헌터", ["Sampyeonjapga"], ["SSS-Class Gacha Hunter"])) === "sss-class-gacha-hunter");
+      check("🔴 I Was the Final Boss ne prend plus « Mr Devourer »", (await find("I Was the Final Boss", "보스였음", ["Lucks"], ["I Used to Be a Boss"])) === null);
+      check("🔴 Being Raised by Villains ne prend plus « Raising Villains the Right Way »",
+        (await find("Being Raised by Villains", "악당들에게 키워지는 중입니다", ["Ja, Eunhyang"], ["I'm Being Raised by Villains"])) === null);
+      check("🔴 How Did I Become the Princess? ne prend plus « Starting Today, I'm a Player »",
+        (await find("How Did I Become the Princess?", "오늘부터 황녀?!", ["Niwe"], ["Starting From Today, I'm a Princess?!"])) === null);
+      check("🔴 titre coréen très court : ne suffit pas, « Helmut » (1996) n'est pas « The Forsaken Child »",
+        (await find("Helmut", "헬무트", ["Kwon, Gyo-jung"])) === null);
+      check("🔴 titre court contredit par le titre coréen de la page : refusé",
+        (await find("Demon Lord", "마왕", ["Kim, Namjae"], ["Demon King"])) === null);
+      check("… mais accepté avec un auteur en commun",
+        (await find("Majeh", "魔帝 -마제-", ["Kim, Jae-Hwan", "Na, In-Soo"], ["Demon King"])) === "demon-king");
+      check("titre court que rien ne contredit : gardé", (await find("Existence", "존재", ["Kwang Jin"])) === "existence");
+      check("page sans autre titre : trouvée malgré un « and the » de différence",
+        (await find("Necromancer Academy and the Genius Summoner", "네크로맨서 학교의 소환천재", ["Iljesagyeok"])) === "necromancer-academys-genius-summoner");
+      check("page sans autre titre : le titre affiché suffit s'il est assez long",
+        (await find("Level Up with the Gods", "신과 함께 레벨업", ["Heuk Ain"])) === "leveling-with-the-gods");
+
+      for (const kind of ["status", "markup"] as const) {
+        const scraper = new AsuraComicScraper();
+        broken = kind;
+        const failed = await scraper.scrapeChapters("Existence").then(() => false, () => true);
+        broken = "";
+        check(`🔴 liste ${kind === "status" ? "refusée" : "illisible"} : une erreur, pas « série absente », et l'essai suivant repart`,
+          failed && (await scraper.scrapeChapters("Existence")).length === 1);
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
+
   {
     console.log("\n— Webhook applicatif : un confort qui ne doit jamais coûter le run");
     const {
