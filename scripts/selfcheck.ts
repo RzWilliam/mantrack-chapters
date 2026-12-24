@@ -1053,6 +1053,10 @@ async function main(): Promise<void> {
 
     check("🔴 Bastard (Carnby Kim) n'est pas Bastard!! (Hagiwara)",
       isOtherSeries({ titles: ["Bastard!!", "BASTARD!! -暗黒の破壊神-"], authors: ["Hagiwara Kazushi"] }, carnby, ["Bastard"]));
+    check("🔴 Wind Breaker (Nii) n'est pas le manhwa, même avec un titre d'origine en lettres latines",
+      other(["Wind Breaker", "윈드브레이커"], ["Jo Yong Seok"], "WIND BREAKER", ["Nii, Satoru"], ["Wind Breaker"]));
+    check("titre d'origine en lettres latines, sans titre coréen sur la page : gardée",
+      !other(["Gangsta.", "ギャングスタ"], ["Kosuke"], "GANGSTA.", ["Kohske"], ["Gangsta."]));
     check("même auteur, titre d'origine absent de la page : gardée", !other(["Planetes"], ["Yukimura Makoto"], "プラネテス ΠΛΑΝΗΤΕΣ", ["Yukimura, Makoto"]));
     check("autre auteur affiché mais même titre d'origine : gardée", !other(["Solo", "나 혼자만"], ["Studio"], "나 혼자만", ["Chugong"]));
     check("nom collé ou séparé (SankakuHead) : le même", !other(["Umaru"], ["Sankaku Head"], "干物妹", ["SankakuHead"]));

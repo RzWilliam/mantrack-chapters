@@ -58,6 +58,9 @@ export function sharesAuthor(a: string[], b: string[]): boolean | null {
   return found.some((word) => known.has(word));
 }
 
+const HANGUL = /\p{Script=Hangul}/u;
+const NON_LATIN_LETTER = /(?!\p{Script=Latin})\p{L}/u;
+
 /** À partir de ce nombre de mots, deux séries ne portent pas le même titre par hasard. */
 const LONG_TITLE_WORDS = 5;
 
@@ -81,6 +84,12 @@ export function isOtherSeries(
 
   const native = series?.nativeTitle?.trim();
   if (!native) return false;
-  const known = [native, ...titles.filter((title) => title.trim().split(/\s+/).length >= LONG_TITLE_WORDS)];
-  return !page.titles.some((title) => known.some((k) => isSameTitle(title, k)));
+  const longTitles = titles.filter((title) => title.trim().split(/\s+/).length >= LONG_TITLE_WORDS);
+  const carriesOne = (known: string[]) => page.titles.some((title) => known.some((k) => isSameTitle(title, k)));
+  // Un titre d'origine en lettres latines est aussi celui de l'homonyme : « WIND BREAKER »
+  // (Nii Satoru) prenait la page du manhwa. Un titre coréen sur la page les départage.
+  if (!NON_LATIN_LETTER.test(native) && page.titles.some((title) => HANGUL.test(title))) {
+    return !carriesOne(longTitles);
+  }
+  return !carriesOne([native, ...longTitles]);
 }
