@@ -16,6 +16,8 @@ interface SearchResult {
   id: string;
   title: string;
   authors: string[];
+  /** Année de début, `null` si le site ne la donne pas. */
+  year: number | null;
 }
 
 interface MangaChapter {
@@ -130,7 +132,7 @@ export class WeebCentralScraper implements MangaScraper {
         console.log(`[Weeb Central] "${query}": ${results.length} results`);
         bestMatch =
           this.findConfirmed(titles, results, authors) ??
-          (index === 0 ? this.findSimilar(titles, results, authors) : null);
+          (index === 0 ? this.findSimilar(titles, results, authors, identity?.startYear) : null);
         if (bestMatch) break;
       }
 
@@ -298,7 +300,14 @@ export class WeebCentralScraper implements MangaScraper {
         .map((_, name) => $(name).text().replace(/,\s*$/, "").trim())
         .get()
         .filter(Boolean);
-      if (id && title) results.push({ id, title, authors });
+      const year = $(el)
+        .find("section.hidden strong")
+        .filter((_, label) => $(label).text().startsWith("Year"))
+        .first()
+        .parent()
+        .find("span")
+        .text();
+      if (id && title) results.push({ id, title, authors, year: parseInt(year, 10) || null });
     });
     return results;
   }
@@ -329,17 +338,24 @@ export class WeebCentralScraper implements MangaScraper {
   /**
    * À défaut, le titre le plus ressemblant, sauf s'il est différent ET d'un autre auteur :
    * « Wake Up, Girls! » recevait les chapitres de « Wake Up Deadman ».
+   *
+   * 🔴 Un titre identique d'un autre auteur n'est gardé que si l'année de début concorde :
+   * « Rainbow » (Kim Jae-Hwan, 1993) recevait celui d'Abe George (2002). L'année reconnaît
+   * les noms écrits autrement : « Doom Breaker » (Cheongdam ou Blue-Deep), 2021 des deux côtés.
    */
   private findSimilar(
     titles: string[],
     results: SearchResult[],
     authors: string[],
+    startYear?: number | null,
   ): SearchResult | null {
+    const sameStart = (year: number | null) =>
+      !!startYear && year !== null && Math.abs(year - startYear) <= 1;
     const [main, ...others] = titles;
     const possible = results.filter(
       (r) =>
         sharesAuthor(authors, r.authors) !== false ||
-        titles.some((title) => isSameTitle(title, r.title)),
+        (sameStart(r.year) && titles.some((title) => isSameTitle(title, r.title))),
     );
     return this.findBestMatch(main, possible, others);
   }

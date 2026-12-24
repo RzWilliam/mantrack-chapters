@@ -721,7 +721,7 @@ export class ChapterService {
   }
 
   /**
-   * Auteurs et titre d'origine d'une série, pour départager les homonymes.
+   * Auteurs, titre d'origine et année de début d'une série, pour départager les homonymes.
    *
    * Lus ici et non reçus de l'appelant : l'application et le cron en profitent sans rien
    * changer à leurs appels. Une lecture en échec n'est pas bloquante : les titres suffisent
@@ -730,7 +730,7 @@ export class ChapterService {
   private async fetchIdentity(malId: number): Promise<SeriesIdentity | undefined> {
     const { data, error } = await supabase
       .from("mangas")
-      .select("title_japanese, authors")
+      .select("title_japanese, authors, published_from")
       .eq("mal_id", malId)
       .maybeSingle();
 
@@ -739,10 +739,15 @@ export class ChapterService {
       return undefined;
     }
 
-    const row = data as { title_japanese: string | null; authors: { name?: string }[] | null } | null;
+    const row = data as {
+      title_japanese: string | null;
+      authors: { name?: string }[] | null;
+      published_from: string | null;
+    } | null;
     return {
       nativeTitle: row?.title_japanese,
       authors: (row?.authors ?? []).flatMap((author) => author.name ?? []),
+      startYear: row?.published_from ? Number(row.published_from.slice(0, 4)) : null,
     };
   }
 

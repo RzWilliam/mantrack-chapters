@@ -6,6 +6,8 @@ export interface SeriesIdentity {
   /** Titre dans sa langue d'origine (MyAnimeList `title_japanese`, coréen et chinois compris). */
   nativeTitle?: string | null;
   authors?: string[];
+  /** Année de début de parution. */
+  startYear?: number | null;
 }
 
 /** Ce que la page d'une source dit de la série qu'elle présente. */
