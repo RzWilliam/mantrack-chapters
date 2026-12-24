@@ -1,14 +1,21 @@
 import { ScrapedChapter } from "../types";
 import { SCRAPER_TIMEOUT_MS } from "../lib/http";
+import { isSameTitle, sharesAuthor, type SeriesIdentity } from "../lib/seriesIdentity";
 import { MangaScraper } from "./types";
 import { load } from "cheerio";
 
 const BASE_URL = "https://weebcentral.com";
 
+/** Recherches au plus pour une série : le titre habituel, puis ses autres titres. */
+const MAX_SEARCHES = 4;
+
+/** À partir de ce nombre de mots, un titre identique suffit à reconnaître la série. */
+const DISTINCTIVE_TITLE_WORDS = 3;
+
 interface SearchResult {
   id: string;
   title: string;
-  [key: string]: unknown;
+  authors: string[];
 }
 
 interface MangaChapter {
@@ -102,6 +109,8 @@ export class WeebCentralScraper implements MangaScraper {
     malId?: number,
     titleSynonyms?: string[],
     titleEnglish?: string,
+    _knownLink?: string,
+    identity?: SeriesIdentity,
   ): Promise<ScrapedChapter[]> {
     try {
       console.log(
@@ -111,73 +120,19 @@ export class WeebCentralScraper implements MangaScraper {
       const gotScraping = await this.got();
       const searchTitle = titleEnglish || mangaTitle;
 
-      // Truncate at first special character for the API query
-      // e.g. "The Swordmaster's Son" → search "The Swordmaster", match against full title
-      const searchQuery = this.truncateAtSpecialChar(searchTitle);
-      if (searchQuery !== searchTitle) {
-        console.log(
-          `[Weeb Central] Truncated query: "${searchTitle}" → "${searchQuery}"`,
-        );
+      const titles = [searchTitle, mangaTitle, ...(titleSynonyms ?? [])];
+      const authors = identity?.authors ?? [];
+
+      // Steps 1 and 2: search, and stop at the first query that gives the series
+      let bestMatch: SearchResult | null = null;
+      for (const [index, query] of this.searchQueries(titles).entries()) {
+        const results = await this.search(gotScraping, query);
+        console.log(`[Weeb Central] "${query}": ${results.length} results`);
+        bestMatch =
+          this.findConfirmed(titles, results, authors) ??
+          (index === 0 ? this.findSimilar(titles, results, authors) : null);
+        if (bestMatch) break;
       }
-
-      console.log(`[Weeb Central] Searching with query: "${searchQuery}"`);
-
-      // Step 1: Search
-      const searchParams = new URLSearchParams({
-        limit: "32",
-        offset: "0",
-        text: searchQuery,
-        sort: "Best Match",
-        order: "Descending",
-        official: "Any",
-        anime: "Any",
-        adult: "Any",
-        display_mode: "Full Display",
-      });
-
-      const currentUrl = `${BASE_URL}/search?text=${encodeURIComponent(searchQuery)}&sort=Best+Match&order=Descending&official=Any&anime=Any&adult=Any&display_mode=Full+Display`;
-
-      const searchResponse = await gotScraping.get(
-        `${BASE_URL}/search/data?${searchParams}`,
-        {
-          headers: {
-            "HX-Request": "true",
-            "HX-Current-URL": currentUrl,
-            Referer: `${BASE_URL}/`,
-          },
-          responseType: "text",
-          // Borne la requête : got-scraping n'a pas de timeout par défaut, et sa
-          // politique de retry (2 tentatives) multiplierait l'attente d'autant.
-          timeout: { request: SCRAPER_TIMEOUT_MS },
-          retry: { limit: 1 },
-        },
-      );
-
-      const $search = load(searchResponse.body as string);
-      const results: SearchResult[] = [];
-
-      $search("article.bg-base-300").each((_, el) => {
-        const href =
-          $search(el).find("section a").first().attr("href") || "";
-        const id = href.split("/series/")[1] || "";
-        const title =
-          $search(el)
-            .find("section.hidden.lg\\:block .tooltip a")
-            .text()
-            .trim() ||
-          $search(el).find("section a .text-ellipsis").text().trim();
-        if (id && title) results.push({ id, title });
-      });
-
-      console.log(`[Weeb Central] Found ${results.length} results`);
-
-      if (results.length === 0) return [];
-
-      // Step 2: Find best match using full original title (not the truncated query)
-      const bestMatch = this.findBestMatch(searchTitle, results, [
-        mangaTitle,
-        ...(titleSynonyms ?? []),
-      ]);
 
       if (!bestMatch) {
         console.log(`[Weeb Central] No suitable match found`);
@@ -273,6 +228,123 @@ export class WeebCentralScraper implements MangaScraper {
   }
 
   /**
+   * Requêtes à essayer, dans l'ordre, sans doublon.
+   *
+   * 🔴 La recherche du site bute sur la ponctuation : « Rent-A-Girlfriend » ne rend rien,
+   * « Rent A Girlfriend » trouve la série. Et une série peut y être rangée sous son titre
+   * d'origine ou un autre nom. Avec une seule requête, 55 séries en cours sur 561 restaient
+   * introuvables alors qu'elles y étaient (décembre 2026).
+   */
+  private searchQueries(titles: string[]): string[] {
+    const spaced = (title: string) => title.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const [main, original = main, ...synonyms] = titles;
+    const seen = new Set<string>();
+    return [
+      this.truncateAtSpecialChar(main),
+      spaced(main),
+      this.truncateAtSpecialChar(original),
+      ...synonyms.map((title) => this.truncateAtSpecialChar(title)),
+    ]
+      .filter((query, index) => {
+        const key = query.toLowerCase();
+        if (seen.has(key) || (index > 0 && !/[a-z]{2}/.test(key))) return false;
+        seen.add(key);
+        return true;
+      })
+      .slice(0, MAX_SEARCHES);
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async search(gotScraping: any, query: string): Promise<SearchResult[]> {
+    const searchParams = new URLSearchParams({
+      limit: "32",
+      offset: "0",
+      text: query,
+      sort: "Best Match",
+      order: "Descending",
+      official: "Any",
+      anime: "Any",
+      adult: "Any",
+      display_mode: "Full Display",
+    });
+
+    const response = await gotScraping.get(`${BASE_URL}/search/data?${searchParams}`, {
+      headers: {
+        "HX-Request": "true",
+        "HX-Current-URL": `${BASE_URL}/search?text=${encodeURIComponent(query)}&sort=Best+Match&order=Descending&official=Any&anime=Any&adult=Any&display_mode=Full+Display`,
+        Referer: `${BASE_URL}/`,
+      },
+      responseType: "text",
+      // Borne la requête : got-scraping n'a pas de timeout par défaut, et sa
+      // politique de retry (2 tentatives) multiplierait l'attente d'autant.
+      timeout: { request: SCRAPER_TIMEOUT_MS },
+      retry: { limit: 1 },
+    });
+
+    const $ = load(response.body as string);
+    const results: SearchResult[] = [];
+    $("article.bg-base-300").each((_, el) => {
+      const href = $(el).find("section a").first().attr("href") || "";
+      const id = href.split("/series/")[1] || "";
+      const title =
+        $(el).find("section.hidden.lg\\:block .tooltip a").text().trim() ||
+        $(el).find("section a .text-ellipsis").text().trim();
+      const authors = $(el)
+        .find("section.hidden strong")
+        .filter((_, label) => $(label).text().startsWith("Author"))
+        .first()
+        .parent()
+        .find("span")
+        .map((_, name) => $(name).text().replace(/,\s*$/, "").trim())
+        .get()
+        .filter(Boolean);
+      if (id && title) results.push({ id, title, authors });
+    });
+    return results;
+  }
+
+  /**
+   * La série dont on est sûr : un de ses titres, à l'identique, et un auteur en commun.
+   * Sans auteur en commun, le titre ne suffit que s'il est assez long : les noms coréens
+   * sont transcrits de mille façons, mais « Wind Breaker » désigne deux séries.
+   */
+  private findConfirmed(
+    titles: string[],
+    results: SearchResult[],
+    authors: string[],
+  ): SearchResult | null {
+    const wordCount = (title: string) => title.replace(/\([^)]*\)/g, "").trim().split(/\s+/).length;
+    const written = new Set(titles.map((title) => title.trim().toLowerCase()));
+    const sure = results.filter(
+      (r) =>
+        // « (Volume) » : la même série, mais parfois numérotée par tome.
+        !/\(volume\)$/i.test(r.title) &&
+        titles.some((title) => isSameTitle(title, r.title)) &&
+        (sharesAuthor(authors, r.authors) || wordCount(r.title) >= DISTINCTIVE_TITLE_WORDS),
+    );
+    // « Citrus » et « Citrus+ » ne diffèrent que d'un signe : le titre écrit pareil d'abord.
+    return sure.find((r) => written.has(r.title.toLowerCase())) ?? sure[0] ?? null;
+  }
+
+  /**
+   * À défaut, le titre le plus ressemblant, sauf s'il est différent ET d'un autre auteur :
+   * « Wake Up, Girls! » recevait les chapitres de « Wake Up Deadman ».
+   */
+  private findSimilar(
+    titles: string[],
+    results: SearchResult[],
+    authors: string[],
+  ): SearchResult | null {
+    const [main, ...others] = titles;
+    const possible = results.filter(
+      (r) =>
+        sharesAuthor(authors, r.authors) !== false ||
+        titles.some((title) => isSameTitle(title, r.title)),
+    );
+    return this.findBestMatch(main, possible, others);
+  }
+
+  /**
    * Truncate a title at the first special character for use as search query.
    * Keeps the truncated form only if it's long enough to be meaningful.
    *
@@ -295,11 +367,11 @@ export class WeebCentralScraper implements MangaScraper {
    * les autres titres connus de la série sont essayés (« Reborn! » → « Katekyo Hitman
    * Reborn! »).
    */
-  private findBestMatch(
+  private findBestMatch<T extends { id: string; title: string }>(
     searchQuery: string,
-    results: Array<{ id: string; title: string }>,
+    results: T[],
     otherTitles: string[] = [],
-  ): { id: string; title: string } | null {
+  ): T | null {
     const normalizedQuery = this.normalizeTitle(searchQuery);
     const queryWords = normalizedQuery.split(/\s+/).filter((w) => w.length > 0);
 
@@ -313,7 +385,7 @@ export class WeebCentralScraper implements MangaScraper {
       return next === undefined ? null : this.findBestMatch(next, results, rest);
     }
 
-    let bestMatch: { id: string; title: string } | null = null;
+    let bestMatch: T | null = null;
     let highestScore = 0;
 
     for (const result of results) {
