@@ -48,6 +48,19 @@ function nameWords(name: string): string[] {
     .filter((word) => word.length > 1);
 }
 
+/** Un auteur en commun ? `null` : l'un des deux côtés n'en donne aucun. */
+export function sharesAuthor(a: string[], b: string[]): boolean | null {
+  // Le nom entier en plus de ses mots : « SankakuHead » et « Sankaku Head » sont le même.
+  const wordsAndName = (name: string) => [...nameWords(name), nameWords(name).join("")];
+  const known = new Set(a.flatMap(wordsAndName).filter(Boolean));
+  const found = b.flatMap(wordsAndName).filter(Boolean);
+  if (known.size === 0 || found.length === 0) return null;
+  return found.some((word) => known.has(word));
+}
+
+const HANGUL = /\p{Script=Hangul}/u;
+const NON_LATIN_LETTER = /(?!\p{Script=Latin})\p{L}/u;
+
 /** À partir de ce nombre de mots, deux séries ne portent pas le même titre par hasard. */
 const LONG_TITLE_WORDS = 5;
 
@@ -67,15 +80,16 @@ export function isOtherSeries(
   series: SeriesIdentity | undefined,
   titles: string[] = []
 ): boolean {
-  // Le nom entier en plus de ses mots : « SankakuHead » et « Sankaku Head » sont le même.
-  const wordsAndName = (name: string) => [...nameWords(name), nameWords(name).join("")];
-  const expected = new Set((series?.authors ?? []).flatMap(wordsAndName).filter(Boolean));
-  const found = page.authors.flatMap(wordsAndName).filter(Boolean);
-  if (expected.size === 0 || found.length === 0) return false;
-  if (found.some((word) => expected.has(word))) return false;
+  if (sharesAuthor(series?.authors ?? [], page.authors) !== false) return false;
 
   const native = series?.nativeTitle?.trim();
   if (!native) return false;
-  const known = [native, ...titles.filter((title) => title.trim().split(/\s+/).length >= LONG_TITLE_WORDS)];
-  return !page.titles.some((title) => known.some((k) => isSameTitle(title, k)));
+  const longTitles = titles.filter((title) => title.trim().split(/\s+/).length >= LONG_TITLE_WORDS);
+  const carriesOne = (known: string[]) => page.titles.some((title) => known.some((k) => isSameTitle(title, k)));
+  // Un titre d'origine en lettres latines est aussi celui de l'homonyme : « WIND BREAKER »
+  // (Nii Satoru) prenait la page du manhwa. Un titre coréen sur la page les départage.
+  if (!NON_LATIN_LETTER.test(native) && page.titles.some((title) => HANGUL.test(title))) {
+    return !carriesOne(longTitles);
+  }
+  return !carriesOne([native, ...longTitles]);
 }

@@ -338,6 +338,52 @@ async function main(): Promise<void> {
       match("Pick Me Up", ["Pick Me Up, Infinite Gacha"]) !== null && match("Mirai Nikki", ["Berserk"]) === null);
   }
 
+  console.log("\n— Weeb Central : les autres titres sont essayés, et l'auteur départage les homonymes");
+  {
+    const { WeebCentralScraper } = await import("../src/scrapers/weebCentralScraper");
+    type Result = [title: string, author: string];
+    const run = async (site: Record<string, Result[]>, title: string, english?: string, synonyms: string[] = [], authors: string[] = []) => {
+      const scraper = new WeebCentralScraper();
+      const queries: string[] = [];
+      let picked: string | null = null;
+      (scraper as unknown as { got(): Promise<unknown> }).got = async () => ({
+        get: async (url: string) => {
+          const { pathname, searchParams } = new URL(url);
+          if (!pathname.startsWith("/search/")) {
+            picked = decodeURIComponent(pathname.split("/")[2]);
+            return { body: `<a href="https://weebcentral.com/chapters/ID"><span class="grow"><span>Chapter 1</span></span></a>` };
+          }
+          const query = searchParams.get("text") ?? "";
+          queries.push(query);
+          return {
+            body: (site[query] ?? []).map(([name, author]) =>
+              `<article class="bg-base-300"><section><a href="https://weebcentral.com/series/${encodeURIComponent(name + "|" + author)}/T"><span class="text-ellipsis">${name}</span></a></section>` +
+              `<section class="hidden"><div><strong>Author(s): </strong><span><a>${author}</a>, </span></div></section></article>`).join(""),
+          };
+        },
+      });
+      await scraper.scrapeChapters(title, 1, synonyms, english, undefined, { authors });
+      return { picked, queries };
+    };
+
+    let r = await run({ "Rent A Girlfriend": [["Rent-A-Girlfriend", "MIYAJIMA Reiji"]] },
+      "Kanojo, Okarishimasu", "Rent-A-Girlfriend", [], ["Miyajima, Reiji"]);
+    check("🔴 la ponctuation ne cache plus la série (Rent-A-Girlfriend)", r.picked === "Rent-A-Girlfriend|MIYAJIMA Reiji", r);
+    r = await run({ "Futari Ecchi": [["Futari Ecchi", "KATSU Aki"]] }, "Futari Ecchi", "Manga Sutra", [], ["Katsu, Aki"]);
+    check("rangée sous son titre d'origine : trouvée", r.picked === "Futari Ecchi|KATSU Aki", r);
+    r = await run({ "Wind Breaker": [["Wind Breaker", "Jo YongSeuk"], ["Wind Breaker (NII Satoru)", "NII Satoru"]] },
+      "Wind Breaker", "Wind Breaker", [], ["Nii, Satoru"]);
+    check("🔴 deux séries du même nom : l'auteur départage", r.picked === "Wind Breaker (NII Satoru)|NII Satoru" && r.queries.length === 1, r);
+    r = await run({ "Wake Up": [["Wake Up Deadman", "KIM Yong-Hwan"]] }, "Wake Up, Girls!", undefined, [], ["gum"]);
+    check("🔴 autre titre ET autre auteur : refusée (Wake Up, Girls!)", r.picked === null, r);
+    r = await run({ "Golden Time": [["Golden Time (Umechazuke)", "TAKEMIYA Yuyuko"]] }, "Light and Shadow", undefined, ["Golden Time"], ["Ryu Hyang"]);
+    check("🔴 un titre court d'un autre auteur ne suffit pas", r.picked === null, r);
+    r = await run({ "Citrus": [["Citrus", "SABURO Uta"], ["Citrus+", "SABURO Uta"]] }, "Citrus+", "Citrus+", [], ["Saburo Uta"]);
+    check("🔴 « Citrus+ » n'est pas « Citrus »", r.picked === "Citrus+|SABURO Uta", r);
+    r = await run({}, "Alpha One", "Beta Two", ["Gamma Three", "Delta Four", "Epsilon Five", "僕のヒーロー"]);
+    check("série absente : quatre recherches au plus", r.queries.length === 4, r);
+  }
+
   // Une source liste du plus récent au plus ancien : ici, trois versions du chapitre 1.
   console.log("\n— Numéro en double chez une source : un seul gardé, toujours le même");
   {
@@ -818,6 +864,21 @@ async function main(): Promise<void> {
       check("🔴 MangaDex : un chapitre « Official Publisher » est écarté même si le serveur ne filtre pas",
         mdOut.length === 1 && mdOut[0].chapter_number === 150 && mdOut[0].link.endsWith("/scan-150"),
         mdOut);
+
+      mdUrls.length = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        mdUrls.push(url.searchParams.get("title") ?? "feed");
+        if (url.pathname !== "/manga") return mdJson({ data: [mdChapter("c1", "1", null)] });
+        const found = url.searchParams.get("title") === "heaven official's blessing";
+        return mdJson({ data: [{ id: "md", attributes: { title: { en: "T" }, altTitles: [], links: { mal: found ? "140765" : "1" } } }] });
+      }) as typeof fetch;
+      const byEnglish = await new MangaDexScraper().scrapeChapters("Tian Guan Cifu", 140765, [], "Heaven Official's Blessing");
+      check("🔴 MangaDex : trouvée sous son titre anglais, sans jamais accepter un autre MAL ID",
+        byEnglish.length === 1 && mdUrls.join() === "tian guan cifu,heaven official's blessing,feed", mdUrls);
+      mdUrls.length = 0;
+      check("MangaDex : série absente, aucun chapitre et pas de requête en double",
+        (await new MangaDexScraper().scrapeChapters("Blue Lock", 2, [], "Blue Lock")).length === 0 && mdUrls.join() === "blue lock", mdUrls);
     } finally {
       globalThis.fetch = realFetch;
     }
@@ -992,6 +1053,10 @@ async function main(): Promise<void> {
 
     check("🔴 Bastard (Carnby Kim) n'est pas Bastard!! (Hagiwara)",
       isOtherSeries({ titles: ["Bastard!!", "BASTARD!! -暗黒の破壊神-"], authors: ["Hagiwara Kazushi"] }, carnby, ["Bastard"]));
+    check("🔴 Wind Breaker (Nii) n'est pas le manhwa, même avec un titre d'origine en lettres latines",
+      other(["Wind Breaker", "윈드브레이커"], ["Jo Yong Seok"], "WIND BREAKER", ["Nii, Satoru"], ["Wind Breaker"]));
+    check("titre d'origine en lettres latines, sans titre coréen sur la page : gardée",
+      !other(["Gangsta.", "ギャングスタ"], ["Kosuke"], "GANGSTA.", ["Kohske"], ["Gangsta."]));
     check("même auteur, titre d'origine absent de la page : gardée", !other(["Planetes"], ["Yukimura Makoto"], "プラネテス ΠΛΑΝΗΤΕΣ", ["Yukimura, Makoto"]));
     check("autre auteur affiché mais même titre d'origine : gardée", !other(["Solo", "나 혼자만"], ["Studio"], "나 혼자만", ["Chugong"]));
     check("nom collé ou séparé (SankakuHead) : le même", !other(["Umaru"], ["Sankaku Head"], "干物妹", ["SankakuHead"]));

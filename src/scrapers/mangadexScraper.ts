@@ -41,37 +41,40 @@ export class MangaDexScraper {
 
   /**
    * Main method to scrape chapters for a manga using mal_id for precise matching
-   * @param mangaTitle - Titre du manga (utilisé pour la recherche partielle)
+   * @param mangaTitle - Titre du manga
    * @param malId - MAL ID du manga (REQUIS pour trouver le bon manga)
    * @param titleSynonyms - Optional array of alternative titles (not used by MangaDex)
+   * @param titleEnglish - Optional English title, tried last
    */
   async scrapeChapters(
     mangaTitle: string,
     malId?: number,
-    titleSynonyms?: string[]
+    titleSynonyms?: string[],
+    titleEnglish?: string
   ): Promise<ScrapedChapter[]> {
     try {
       console.log(
         `Scraping MangaDex for: ${mangaTitle}${malId ? ` (MAL ID: ${malId})` : " (WARNING: No MAL ID provided)"}`
       );
 
-      // Step 1: Search for the manga with partial title (max 3 mots)
-      const searchResults = await this.searchManga(mangaTitle);
-      if (searchResults.length === 0) {
-        console.log(`No manga found for "${mangaTitle}" on MangaDex`);
+      if (!malId) {
+        console.log(`✗ MAL ID is required to match manga on MangaDex`);
         return [];
       }
 
-      console.log(`Found ${searchResults.length} search results`);
+      // Steps 1 and 2: search, and stop at the first query that lists this MAL ID.
+      // Les trois premiers mots suffisent presque toujours, mais un titre long s'y noie
+      // et une série rangée sous son titre anglais n'y répond pas. Aucun risque
+      // d'homonyme à insister : seul le MAL ID décide.
+      let bestMatch: MangaDexSearchResult | null = null;
+      for (const query of this.searchQueries(mangaTitle, titleEnglish)) {
+        const searchResults = await this.searchManga(query);
+        bestMatch = searchResults.find((result) => result.malId === String(malId)) ?? null;
+        if (bestMatch) break;
+      }
 
-      // Step 2: Find match using MAL ID (required)
-      const bestMatch = this.findBestMatch(mangaTitle, searchResults, malId);
       if (!bestMatch) {
-        if (malId) {
-          console.log(`✗ No manga with MAL ID ${malId} found in search results`);
-        } else {
-          console.log(`✗ MAL ID is required to match manga on MangaDex`);
-        }
+        console.log(`✗ No manga with MAL ID ${malId} found on MangaDex`);
         return [];
       }
 
@@ -90,17 +93,15 @@ export class MangaDexScraper {
   }
 
   /**
-   * Search for manga on MangaDex API using partial title
+   * Search for manga on MangaDex API
    */
-  private async searchManga(title: string): Promise<MangaDexSearchResult[]> {
+  private async searchManga(searchQuery: string): Promise<MangaDexSearchResult[]> {
     try {
-      // Extraire les mots significatifs du titre (enlever les articles, etc.)
-      const searchQuery = this.extractKeywords(title);
       const searchUrl = `${this.baseUrl}/manga?title=${encodeURIComponent(
         searchQuery
-      )}&limit=20&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&includes[]=cover_art`;
+      )}&limit=100&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica`;
 
-      console.log(`Searching MangaDex API with keywords: "${searchQuery}"`);
+      console.log(`Searching MangaDex API: "${searchQuery}"`);
 
       const response = await fetch(searchUrl, {
         signal: scraperSignal(),
@@ -154,50 +155,11 @@ export class MangaDexScraper {
     }
   }
 
-  /**
-   * Extract first 3 words from title for search
-   */
-  private extractKeywords(title: string): string {
-    const words = title
-      .toLowerCase()
-      .trim()
-      .split(/\s+/)
-      .filter((word) => word.length > 0)
-      .slice(0, 3)
-      .join(" ");
-    
-    console.log(`Extracted first 3 words from "${title}": "${words}"`);
-    return words;
-  }
-
-  /**
-   * Find the matching manga from search results using MAL ID
-   * Returns null if no MAL ID match is found
-   */
-  private findBestMatch(
-    searchTitle: string,
-    results: MangaDexSearchResult[],
-    malId?: number
-  ): MangaDexSearchResult | null {
-    if (results.length === 0) return null;
-
-    // Si un MAL ID est fourni, chercher UNIQUEMENT une correspondance exacte
-    if (malId) {
-      const malIdStr = malId.toString();
-      const exactMatch = results.find((result) => result.malId === malIdStr);
-      
-      if (exactMatch) {
-        console.log(`✓ Found exact match using MAL ID: ${malId}`);
-        return exactMatch;
-      } else {
-        console.log(`✗ No manga found with MAL ID: ${malId} in search results`);
-        return null;
-      }
-    }
-
-    // Si pas de MAL ID fourni, retourner null
-    console.log(`✗ No MAL ID provided, cannot match manga`);
-    return null;
+  /** Requêtes à essayer, dans l'ordre : trois premiers mots, titre entier, titre anglais. */
+  private searchQueries(title: string, titleEnglish?: string): string[] {
+    const words = title.toLowerCase().trim().split(/\s+/);
+    const queries = [words.slice(0, 3).join(" "), words.join(" "), titleEnglish?.toLowerCase().trim()];
+    return [...new Set(queries.filter((query): query is string => Boolean(query)))];
   }
 
   /**
